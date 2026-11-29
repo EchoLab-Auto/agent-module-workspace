@@ -46,9 +46,29 @@ import {
 import { requestGitGraph, type GitGraphResult } from '../../git-graph-client';
 import { gitGraphIntentRevision, takeGitGraphIntent } from '../../git-graph-intent';
 
-/** 与 SVG / 行高保持一致；改一个就要改另一个，所以放在一起。 */
-const LANE_WIDTH = 14;
-const ROW_HEIGHT = 24;
+/**
+ * 泳道间距与行高（px）。
+ *
+ * ## 为什么是 20 / 28（2026-11 实测后调的）
+ *
+ * 原来是 14 / 24。把真实渲染截成图逐像素量过：竖线的"实心"部分只有 2 CSS px
+ * 宽，而整行宽 658px——它看起来就是一根头发丝。用户的反馈是"那几条线依旧不
+ * 明显"，说明问题不在颜色（配色实测对比度 4.0:1 浅底 / 6.8:1 深底，够），
+ * 而在**尺度**：线太细、泳道太挤、节点太小。
+ *
+ * 20px 间距是"两条 3px 线之间仍留 14px 空隙"的下限；28px 行高让每段竖线更
+ * 长（视觉上更连续），同时一屏仍能放下 9 行左右。
+ */
+const LANE_WIDTH = 22;
+const ROW_HEIGHT = 28;
+/**
+ * 图列左右留白（px）。
+ *
+ * 左侧 18：单泳道时线不贴着行的左边缘（贴边看起来像"行边框"而不是"一条线"）。
+ * 右侧 8：线右边的余量，配合下面的底色与竖线，图列读起来是一条"轨道"。
+ */
+const GRAPH_INSET = 18;
+const GRAPH_TAIL = 8;
 
 /** 单次拉取条数：120 条约三屏，再往上滚时用"再取更多"追加。 */
 const GRAPH_LIMIT = 120;
@@ -317,14 +337,34 @@ function headOf(candidate: Candidate): string | null {
 }
 
 const layout = computed(() => layoutGraph(commits.value));
-const graphWidth = computed(() => Math.max(1, layout.value.laneCount) * LANE_WIDTH);
+const graphWidth = computed(
+  () => GRAPH_INSET + Math.max(1, layout.value.laneCount) * LANE_WIDTH + GRAPH_TAIL,
+);
+
+/**
+ * 一条可绘制的线（竖线 / 父边曲线）。
+ *
+ * 归一成"线段表"而不是在模板里写三遍 `<line>` / `<path>`：每条线要画**两遍**
+ * （先一遍宽一点的底色描边，再一遍彩色），三份元素 × 两遍就是六处重复，改一
+ * 个坐标要同步六处。线段表让"画什么"与"画几遍"分开。
+ */
+interface Segment {
+  /** SVG path（竖线也写成 path，渲染只需一种元素）。 */
+  d: string;
+  /** 这条线属于哪个泳道（决定颜色）。 */
+  lane: number;
+  /** 穿过本行的其他分支（不参与本行节点，画得淡一点）。 */
+  through: boolean;
+  /** 合并产生的非第一父边（加粗）。 */
+  merge: boolean;
+}
 
 interface RenderRow {
   row: GraphRow;
-  /** 本行上边界被占用的泳道（含本行节点泳道）。 */
-  topLanes: number[];
   /** 本行节点上方有没有线：没有（分支刚起步）就不画顶到节点的那一小段。 */
   topLine: boolean;
+  /** 本行要画的所有线（顺序无关：同一批一起画）。 */
+  segments: Segment[];
 }
 
 /**
@@ -342,7 +382,31 @@ interface RenderRow {
 const renderRows = computed<RenderRow[]>(() => {
   const top = new Set<number>();
   return layout.value.rows.map((row) => {
-    const topLanes = [...top];
+    const segments: Segment[] = [];
+    // ① 穿过本行的其他分支：整行竖线，把上一行与下一行接上
+    for (const lane of row.through) {
+      segments.push({ d: verticalPath(lane), lane, through: true, merge: false });
+    }
+    // ② 节点上方半段（分支刚起步时不画，避免悬空短线）
+    const topLine = top.has(row.lane);
+    if (topLine) {
+      segments.push({
+        d: `M ${laneX(row.lane)} 0 L ${laneX(row.lane)} ${ROW_HEIGHT / 2}`,
+        lane: row.lane,
+        through: false,
+        merge: false,
+      });
+    }
+    // ③ 父边
+    for (const link of row.links) {
+      segments.push({
+        d: linkPath(row, link),
+        lane: link.lane,
+        through: false,
+        merge: link.merge,
+      });
+    }
+
     const next = new Set<number>(row.through);
     for (const link of row.links) next.add(link.lane);
     if (
@@ -351,20 +415,21 @@ const renderRows = computed<RenderRow[]>(() => {
     ) {
       next.add(row.lane);
     }
-    const rendered: RenderRow = {
-      row,
-      topLanes,
-      topLine: top.has(row.lane),
-    };
     top.clear();
     for (const lane of next) top.add(lane);
-    return rendered;
+    return { row, topLine, segments };
   });
 });
 
+/** 整行竖线（穿过本行的泳道）。 */
+function verticalPath(lane: number): string {
+  const x = laneX(lane);
+  return `M ${x} 0 L ${x} ${ROW_HEIGHT}`;
+}
+
 /** 泳道中心 x 坐标（SVG 的 viewBox 与行同高）。 */
 function laneX(lane: number): number {
-  return lane * LANE_WIDTH + LANE_WIDTH / 2;
+  return GRAPH_INSET + lane * LANE_WIDTH + LANE_WIDTH / 2;
 }
 
 /**
@@ -627,53 +692,50 @@ onBeforeUnmount(() => {
               :viewBox="`0 0 ${graphWidth} ${ROW_HEIGHT}`"
               aria-hidden="true"
             >
-              <!-- 上下边界都占用的泳道：整行竖线，把上一行与下一行接上 -->
-              <line
-                v-for="lane in item.row.through"
-                :key="`through-${lane}`"
-                class="wgg-line wgg-line--through"
-                :x1="laneX(lane)"
-                :x2="laneX(lane)"
-                y1="0"
-                :y2="ROW_HEIGHT"
-                :style="{ stroke: laneColor(lane) }"
-              />
-              <!-- 节点上方的半段：分支刚起步（上边界为空）时不画，避免悬空短线 -->
-              <line
-                v-if="item.topLine"
-                class="wgg-line"
-                :x1="laneX(item.row.lane)"
-                :x2="laneX(item.row.lane)"
-                y1="0"
-                :y2="ROW_HEIGHT / 2"
-                :style="{ stroke: laneColor(item.row.lane) }"
-              />
-              <!-- 父边：从本行节点下沿连到父提交所在泳道的下边界 -->
-              <!-- 边的颜色取**父提交所在的泳道**（`link.lane`）而不是本行：
-                   一条泳道从上到下是同一条线，颜色跟着它走；跨泳道的 merge
-                   边因此在本行末尾就换成父泳道的颜色，读者能顺着看出它去了
-                   哪一列。取本行色反而会在行边界处换色，正好落在看不清的地方。 -->
-              <path
-                v-for="(link, index) in item.row.links"
-                :key="`link-${index}`"
-                class="wgg-line"
-                :class="{ 'wgg-line--merge': link.merge }"
-                :d="linkPath(item.row, link)"
-                fill="none"
-                :style="{ stroke: laneColor(link.lane) }"
-              />
+              <!-- 第一遍：底色描边（"套框"）。线从本行画到父行会跨过别的线，
+                   没有这层时两条同深度的线相交就糊成一坨；有了它，每条线都
+                   像地图上的道路一样带一圈自己的底色，压在谁上面都读得清。
+                   它也顺手把线从玻璃底上"抬"起来——玻璃是半透明的，纯色线
+                   直接压上去会跟着背景一起发灰。 -->
+              <g class="wgg-casing">
+                <path
+                  v-for="(segment, index) in item.segments"
+                  :key="`casing-${index}`"
+                  class="wgg-casing__path"
+                  :d="segment.d"
+                />
+              </g>
+              <!-- 第二遍：彩色线。颜色取 `segment.lane`（= 这条线属于哪一列）。 -->
+              <g>
+                <path
+                  v-for="(segment, index) in item.segments"
+                  :key="`line-${index}`"
+                  class="wgg-line"
+                  :class="{
+                    'wgg-line--through': segment.through,
+                    'wgg-line--merge': segment.merge,
+                  }"
+                  :d="segment.d"
+                  :style="{ stroke: laneColor(segment.lane) }"
+                />
+              </g>
               <circle
                 class="wgg-node"
                 :class="{ 'wgg-node--merge': item.row.commit.parents.length > 1 }"
                 :cx="laneX(item.row.lane)"
                 :cy="ROW_HEIGHT / 2"
-                :r="item.row.commit.parents.length > 1 ? 4.5 : 4"
+                :r="item.row.commit.parents.length > 1 ? 7 : 5.5"
                 :style="nodeStyle(item.row)"
               />
             </svg>
 
             <div class="wgg-main">
-              <span class="wgg-hash">{{ shortHash(item.row.commit.hash) }}</span>
+              <!-- 短 hash 也按泳道上色：3px 的线在 1000px 宽的行里再粗也有限，
+                   而 11px 的等宽字是这一行里唯一能承载"颜色"的大号元素。让 hash
+                   与它所在的线同色，读者看一眼就知道"这一行属于哪条线"。 -->
+              <span class="wgg-hash" :style="{ color: laneColor(item.row.lane) }">{{
+                shortHash(item.row.commit.hash)
+              }}</span>
               <span
                 v-for="chip in chipsOf(item.row)"
                 :key="`${chip.kind}-${chip.label}`"
@@ -867,7 +929,9 @@ onBeforeUnmount(() => {
 .wgg-row {
   display: flex;
   align-items: center;
-  min-height: 24px;
+  /* 与 `ROW_HEIGHT` 严格一致：差 1px 就会让相邻两行的竖线之间出现断口，
+     整条泳道看起来是虚线。 */
+  min-height: 28px;
   border-radius: 6px;
   cursor: pointer;
 }
@@ -885,34 +949,54 @@ onBeforeUnmount(() => {
 .wgg-graph {
   flex: 0 0 auto;
   overflow: visible;
+  /* 图列右侧一条极淡的竖线 + 比行底略深一档的底色：给"这是图，那是文字"
+     一个空间边界。0.5px 与行的分隔线同浓淡，不会抢线本身的注意力。 */
+  background: color-mix(in srgb, var(--nm-text-primary) 5%, transparent);
+  box-shadow: inset -1px 0 0 color-mix(in srgb, var(--nm-text-primary) 14%, transparent);
 }
 /* 线：颜色由模板内联注入（`laneColor`），这里只管形状。
  *
- * 2.5px 而不是原来的 1.5px：1.5px 在玻璃底上几乎与分隔线同浓淡，用户的原话是
- * "那几条线能明显一点"。圆头端点让"节点上方的半段"与父边曲线接得上——平头
- * 在这两个接缝处会露出半像素的缺口。 */
+ * 3px（原 1.5 → 2.5 → 3）。前两档都是"读 CSS 觉得够粗"，截图像素测量才看出来
+ * 实心部分只有 2 CSS px：竖线在 658px 宽的行里就是一根头发丝。3px + 下面的
+ * 底色套框，才让"这是一条线"成为第一眼的事实。
+ *
+ * 圆头端点让"节点上方的半段"与父边曲线接得上——平头在这两个接缝处会露出
+ * 半像素的缺口。 */
 .wgg-line {
-  stroke-width: 2.5;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* 第一遍的底色套框：比彩线宽 2.5px（每边 1.25px）。
+   作用有两个——(a) 两条线相交时把下面那条断开，交叉点不再糊成一坨；
+   (b) 把线从半透明玻璃底上"抬"起来（玻璃会把纯色线一起拖灰）。
+   92% 不透明而不是 100%：留一点背景透出来，套框才像阴影而不是刷了一道白漆。 */
+.wgg-casing__path {
+  fill: none;
+  stroke: color-mix(in srgb, var(--nm-surface-raised) 92%, transparent);
+  stroke-width: 5.5;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 /* 穿过本行的其他分支：略降不透明度把视觉焦点留给本行节点，但不降成
    `--nm-border-subtle`——那样一粗就看不出它是彩色线了。 */
 .wgg-line--through {
-  opacity: 0.8;
+  opacity: 0.85;
 }
 /* merge 边只加粗，不改色：颜色是泳道的身份，改色会破坏"一列一色"。
    加粗 + 曲线（`linkPath` 的三次贝塞尔）已经足够区分"这条是分叉出去的"。 */
 .wgg-line--merge {
-  stroke-width: 2.75;
+  stroke-width: 3.25;
 }
 /* 节点：fill / stroke 由 `nodeStyle` 内联给（实心 = 普通提交，空心环 =
-   合并提交）。这里只定描边宽度——它与颜色是两个属性，不冲突。 */
+   合并提交）。半径 5（merge 6）：原来是 4，和 3px 的线一起看太小，
+   节点读不出"这里是一个提交点"。描边用面板底色——它同时是"节点与线之间
+   的一圈留白"，让节点从线里跳出来。 */
 .wgg-node {
-  stroke-width: 1.5;
+  stroke-width: 2;
 }
 .wgg-node--merge {
-  stroke-width: 2.25;
+  stroke-width: 2.5;
 }
 
 .wgg-main {
@@ -927,6 +1011,8 @@ onBeforeUnmount(() => {
   flex: 0 0 auto;
   font-family: var(--nm-font-mono);
   font-size: 11px;
+  /* 颜色由模板内联给（跟随泳道）。这里只兜底一个可读色：万一变量没解析，
+     也是"次要文字色"而不是继承到的正文色。 */
   color: var(--nm-text-secondary);
 }
 

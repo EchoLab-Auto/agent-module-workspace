@@ -229,8 +229,9 @@ describe('提交图视图：渲染与交互', () => {
     expect(wrapper.find('.wgg-chip--head').text()).toBe('main');
     expect(wrapper.find('.wgg-chip--tag').text()).toBe('v1.0');
     expect(wrapper.find('.wgg-hash').text()).toBe('abcdef0');
-    // 两条泳道 → 28px；merge 行只有第二父是 merge 边。
-    expect(wrapper.find('.wgg-graph').attributes('width')).toBe('28');
+    // 图列宽 = 左留白 18 + 两条泳道 × 22 + 右留白 8 = 70px；
+    // merge 行只有第二父是 merge 边。
+    expect(wrapper.find('.wgg-graph').attributes('width')).toBe('70');
     expect(wrapper.findAll('.wgg-line--merge')).toHaveLength(1);
     expect(wrapper.find('.wgg-meta').text()).toContain('Echo');
 

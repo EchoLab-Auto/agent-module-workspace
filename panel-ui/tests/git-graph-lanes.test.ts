@@ -37,7 +37,13 @@ import { resetGitGraphIntentForTest } from '../git-graph-intent';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const src = readFileSync(join(here, '..', 'components', 'git', 'WorkspaceGitGraph.vue'), 'utf-8');
-const style = src.match(/<style[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? '';
+// 样式块提取：从**最后一个** `<style` 起截。
+// 不能用非贪婪 `/<style[^>]*>([\s\S]*?)<\/style>/`——script 的注释里出现过
+// 字面量 `<style>`（"两套值定义在 `<style>` 里的 .wgg 上"），那样抓出来的是
+// "半截模板 + 半截样式"的垃圾串，断言会在里面"碰巧"找到要的字样而永远通过。
+const styleStart = src.lastIndexOf('<style');
+const style =
+  styleStart < 0 ? '' : src.slice(src.indexOf('>', styleStart) + 1, src.lastIndexOf('</style>'));
 
 function session(over: Partial<WorkspaceSessionInfo> = {}): WorkspaceSessionInfo {
   return {
@@ -146,6 +152,15 @@ describe('泳道配色', () => {
     wrapper.unmount();
   });
 
+  it('短 hash 按泳道上色（行与线的归属读得出来）', async () => {
+    const wrapper = await mountMerged();
+    const hashes = wrapper.findAll('.wgg-hash').map((node) => node.attributes('style') ?? '');
+    expect(hashes[0]).toMatch(/color: var\(--wgg-lane-0\)/);
+    // 侧支那一行（lane 1）的 hash 必须是第二档色，不能全用一个颜色
+    expect(hashes.some((style) => style.includes('--wgg-lane-1'))).toBe(true);
+    wrapper.unmount();
+  });
+
   it('合并提交画空心环（描边=泳道色、填充=面板底色），普通提交实心', async () => {
     const wrapper = await mountMerged();
     const mergeNode = wrapper.find('.wgg-node--merge');
@@ -161,6 +176,17 @@ describe('泳道配色', () => {
 });
 
 describe('泳道样式（源码契约）', () => {
+  // 先钉住"提取出来的确实是样式块"。这条是 2026-11 一次真实翻车的补丁：
+  // 组件 script 的注释里写了字面量 `<style>`，非贪婪正则从那里开始匹配，
+  // 抓到的是"半截模板 + 半截样式"，下面所有断言都在一段垃圾串里"碰巧命中"，
+  // 永远通过——测试看起来在跑，其实什么都没验证。
+  it('样式块提取是精确的（不能含模板残留）', () => {
+    expect(style.length).toBeGreaterThan(500);
+    expect(style).not.toContain('</template>');
+    expect(style).not.toContain(': string {');
+    expect(style.trimStart().startsWith('/*')).toBe(true);
+  });
+
   it('调色板 8 档，浅色与深色各一套（深色段带 data-theme 选择器）', () => {
     for (let lane = 0; lane < 8; lane += 1) {
       expect(style, `缺 --wgg-lane-${lane}`).toContain(`--wgg-lane-${lane}:`);
