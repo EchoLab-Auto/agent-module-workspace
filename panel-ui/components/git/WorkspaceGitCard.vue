@@ -35,13 +35,14 @@
 //! 通道就用该通道，否则退回全局激活工作区——两卡不会指向不同的工作区。
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import NeumorphismButton from '@echolab-auto/ui-frame/components/NeumorphismButton';
-import { state } from '@echo-agent/panel';
+import { mainViewId, setMainView, state } from '@echo-agent/panel';
 import { sendCommand } from '@echo-agent/panel';
 import PanelIcon from '@echo-agent/panel/components/PanelIcon';
 import type { WorkspaceGitInfo, WorkspaceSessionInfo } from '@echo-agent/panel';
 import { gitDirRevision, gitSessionKey, workspace, workspaceRevision } from '../../workspace-store';
 import { directoryToInput } from '../../workspace';
 import WorkspaceGitDir from './WorkspaceGitDir.vue';
+import { setGitGraphIntent } from '../../git-graph-intent';
 import {
   basename,
   changedCount,
@@ -232,6 +233,19 @@ function requestFetch(directory: string): void {
 }
 
 /**
+ * 打开主区「提交图」。
+ *
+ * 目录走模块内的一次性意图（`git-graph-intent.ts`），不塞进任何 store：
+ * 它只活到目标组件 setup 的那一瞬。`setMainView` 返回 false 表示老壳没有
+ * 切换器——此时意图会留在槽里，用户从顶栏手动切过去仍然生效，不必回滚。
+ */
+function openGraph(directory: string): void {
+  setGitGraphIntent(directory);
+  // id 必须与 `index.ts` 的 `mainViews[].id` 一致（`ext:<扩展 id>:<视图 id>`）。
+  setMainView(mainViewId('echo-agent.workspace', 'gitgraph'));
+}
+
+/**
  * 快照到达 → 收掉**确实回来了**的那部分忙碌态。
  *
  * 不能"任意回包就清空全部"（2026-11 缺陷）：同时刷新 A、B 两个目录时，B 的
@@ -402,6 +416,7 @@ onBeforeUnmount(() => {
             @toggle-group="(kind) => expansion.toggleGroup(dir, kind)"
             @refresh-dir="requestDir(dir.directory)"
             @fetch-dir="requestFetch(dir.directory)"
+            @open-graph="openGraph(dir.directory)"
           />
         </template>
         <!-- 「只看变更」把所有仓库都滤掉时说一句：此前这里是一片空白，

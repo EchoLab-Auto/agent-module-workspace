@@ -1,0 +1,72 @@
+{
+  // 扩展自己的类型检查配置（`npm run typecheck` → `vue-tsc -p tsconfig.json`）。
+  //
+  // 为什么路径要指到面板仓：扩展在运行期通过面板的 import map 拿 `vue` /
+  // `@echo-agent/panel` / `@echolab-auto/ui-frame`，仓里没有这些依赖；类型检查
+  // 必须看**面板实际会加载的那份源码/产物**，否则要么报"找不到模块"，要么
+  // 拿着过期副本通过（2026-11 之前 `tsconfig.json` 缺失，`npm run typecheck`
+  // 直接报 TS5058，等于没有类型检查）。
+  //
+  // 默认路径与 `vitest.config.ts` 同一套假设（同机同级的两棵树），换机器时
+  // 用 `PANEL_SOURCE` 只能解决 vitest；tsc 的 `paths` 不能读环境变量，所以
+  // 这一份配置明确按开发机布局写，构建（vite）不依赖它。
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "types": ["vite/client"],
+    "baseUrl": ".",
+    "paths": {
+      "vue": ["./node_modules/vue"],
+      "@echo-agent/panel": ["../../../.local/share/echo-agent-panel/source/web/src/extension-api.ts"],
+      "@echo-agent/panel/App": ["../../../.local/share/echo-agent-panel/source/web/src/App.vue"],
+      "@echo-agent/panel/components/*": [
+        "../../../.local/share/echo-agent-panel/source/web/src/components/*.vue"
+      ],
+      "@echolab-auto/ui-frame": [
+        "../../../.local/share/echo-agent-panel/source/web/node_modules/@echolab-auto/ui-frame/dist/index.d.ts"
+      ],
+      "@echolab-auto/ui-frame/icons": [
+        "../../../.local/share/echo-agent-panel/source/web/node_modules/@echolab-auto/ui-frame/dist/icons/index.d.ts"
+      ],
+      "@echolab-auto/ui-frame/components/*": [
+        "../../../.local/share/echo-agent-panel/source/web/node_modules/@echolab-auto/ui-frame/dist/components/*/index.d.ts"
+      ],
+      "@echolab-auto/ui-frame/composables/*": [
+        "../../../.local/share/echo-agent-panel/source/web/node_modules/@echolab-auto/ui-frame/dist/composables/*.d.ts"
+      ]
+    }
+  },
+  // 只检查源码与本次新增的测试：存量测试里有一些与本次改动无关的严格类型
+  // 问题（例如 Fixture 少了 `FederationPeerInfo` 后加的两个字段），把它们
+  // 一起拉进来只会让 typecheck 永远红着，反而没人看新代码的错误。
+  "include": ["*.ts", "components/**/*.ts", "components/**/*.vue"],
+  // 构建/测试配置不是产物的一部分：`vitest.config.ts` 的 `test` 键要按
+  // `vitest/config` 解析，而这里的 moduleResolution 走的是 vite 那一套
+  // （两者混在一起会报「`test` 不存在于 UserConfigExport」）。它们由 vite
+  // 自己在运行期校验，不进 typecheck。
+  "exclude": [
+    "node_modules",
+    "dist",
+    "tests/**",
+    "components/**/tests/**",
+    "vite.config.ts",
+    "vitest.config.ts"
+  ],
+  "files": [
+    "tests/git-graph.test.ts",
+    "tests/git-graph-client.test.ts",
+    "tests/git-graph-view.test.ts",
+    "components/git/tests/WorkspaceGitGraphEntry.test.ts"
+  ]
+}

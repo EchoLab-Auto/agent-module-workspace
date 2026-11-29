@@ -60,6 +60,8 @@ const emit = defineEmits<{
   (event: 'toggle-group', kind: ChangeKind): void;
   (event: 'refresh-dir'): void;
   (event: 'fetch-dir'): void;
+  /** 跳到主区「提交图」视图（目录由父组件带过去）。 */
+  (event: 'open-graph'): void;
 }>();
 
 /** 明细过滤词（本组件私有：收起再展开就该清空——见下面的 `watch`）。 */
@@ -166,6 +168,10 @@ function onRefreshKey(event: KeyboardEvent): void {
 function onFetchKey(event: KeyboardEvent): void {
   if (props.fetching) return;
   activate(event, () => emit('fetch-dir'));
+}
+
+function onGraphKey(event: KeyboardEvent): void {
+  activate(event, () => emit('open-graph'));
 }
 </script>
 
@@ -294,6 +300,21 @@ function onFetchKey(event: KeyboardEvent): void {
       <!-- 动作区右对齐：包一层而不是给每个按钮加 `margin-left:auto`——两个
            auto 边距会让空白摊在它们中间，看起来像两个无关的控件。 -->
       <span class="wgc-meta__actions">
+        <!-- 提交图：整张图要一列列泳道，300px 边栏里读不了，所以只在这里
+             放入口，点一下切到主区视图。跨机目录不给：这一版后端直接回
+             "跨机目录暂不支持提交图"，给一个注定报错的按钮更糟。 -->
+        <span
+          v-if="dir.is_repo && !isRemote"
+          class="wgc-graph"
+          role="button"
+          tabindex="0"
+          aria-label="打开提交图"
+          title="打开提交图（泳道 + 分支标签）"
+          @click.stop="emit('open-graph')"
+          @keydown.stop="onGraphKey"
+        >
+          <PanelIcon name="network" size="xs" />
+        </span>
         <!-- 获取远端：连远端、更新 ahead/behind 的基准。与右边那个刷新是**两件事**
              （那个只重读本地 git），所以两个按钮都在、图标也不同。跨机目录不给：
              它得在对端跑，这一版不支持。 -->
@@ -598,6 +619,31 @@ function onFetchKey(event: KeyboardEvent): void {
 .wgc-fetch--busy {
   cursor: default;
   opacity: 0.55;
+}
+
+/* 提交图入口：与上面两个图标钮同一副外观（同一行里的对等动作），
+   不加忙碌态——跳转是瞬时的，视图自己负责加载。 */
+.wgc-graph {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 14px;
+  border-radius: 5px;
+  background: var(--panel-hover);
+  color: var(--nm-text-secondary);
+  cursor: pointer;
+  user-select: none;
+  opacity: 0.75;
+}
+.wgc-graph:hover {
+  background: var(--panel-accent-soft);
+  color: var(--panel-accent);
+  opacity: 1;
+}
+.wgc-graph:focus-visible {
+  outline: 1px solid var(--panel-accent);
 }
 
 /* 上游基准过旧：箭头退成描边灰，提示"这个数字不是当前的"。

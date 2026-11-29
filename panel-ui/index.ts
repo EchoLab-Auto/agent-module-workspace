@@ -16,6 +16,7 @@ import {
 import WorkspacePanel from './components/sessions/WorkspacePanel.vue';
 import WorkspaceFilesRail from './components/files/WorkspaceFilesRail.vue';
 import WorkspaceGitCard from './components/git/WorkspaceGitCard.vue';
+import WorkspaceGitGraph from './components/git/WorkspaceGitGraph.vue';
 import { ensureWorkspaceSessions } from './workspace-prefetch';
 import { changedCount, conflictCount } from './git-changes';
 import {
@@ -34,6 +35,7 @@ import {
   consumeConversationDeleteResult,
   resetConversationDeletes,
 } from './workspace-conversation-delete';
+import { consumeGitGraphResult } from './git-graph-client';
 
 function available(teamId: string | null): boolean {
   const team = teamId === null ? currentTeam(state) : state.teams.find((item) => item.id === teamId) ?? null;
@@ -129,6 +131,9 @@ registerPanelExtension(definePanelExtension({
     acceptEvent(event) {
       // 模块私有方法的回执（`ModuleInvokeResult`）按 request_id 配对；
       // 命中、迟到、别的窗口的回包都由本扩展消化，不进入壳的通用 reducer。
+      // 提交图排在最前：它只读、量大（120 条提交），不该在壳的通用 reducer
+      // 里被逐帧丢弃一遍。
+      if (consumeGitGraphResult(event)) return false;
       if (consumeConversationDeleteResult(event)) return false;
       // 工作区自己的三帧（会话列表 / git 状态 / 目录浏览）由本扩展归约，
       // 不进壳的通用 reducer——壳里没有工作区的字段。
@@ -168,6 +173,17 @@ registerPanelExtension(definePanelExtension({
     icon: 'folder',
     when: ({ teamId }) => available(teamId),
     prefetch: ({ teamId, core }) => { ensureWorkspaceSessions(teamId, core); },
+  }],
+  // 主区视图：顶栏一级入口。`when` 与 railCards 同一门控（模块未挂载 / 工具
+  // 不可用时连按钮都不出现）；组件收到的 `sessionId` 是**对话会话 id**，
+  // 工作区 id 由组件自己从投影解析（见 WorkspaceGitGraph.vue）。
+  mainViews: [{
+    id: 'gitgraph',
+    label: 'Git 图',
+    icon: 'network',
+    hint: '提交图：泳道 + 分支标签',
+    component: WorkspaceGitGraph,
+    when: ({ teamId }) => available(teamId),
   }],
   // 入口按钮（entries）与弹层（overlays）是**两个独立注册面**：只登记 entries
   // 会有按钮但点开无内容（2026-11 事故：编辑时误删这一行）。两处 `id` 必须
