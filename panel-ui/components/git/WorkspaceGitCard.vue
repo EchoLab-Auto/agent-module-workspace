@@ -35,7 +35,7 @@
 //! 通道就用该通道，否则退回全局激活工作区——两卡不会指向不同的工作区。
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import NeumorphismButton from '@echolab-auto/ui-frame/components/NeumorphismButton';
-import { mainViewId, setMainView, state } from '@echo-agent/panel';
+import { overlayId, setEntryOverlay, state } from '@echo-agent/panel';
 import { sendCommand } from '@echo-agent/panel';
 import PanelIcon from '@echo-agent/panel/components/PanelIcon';
 import type { WorkspaceGitInfo, WorkspaceSessionInfo } from '@echo-agent/panel';
@@ -233,16 +233,20 @@ function requestFetch(directory: string): void {
 }
 
 /**
- * 打开主区「提交图」。
+ * 打开「提交图」覆盖面板（悬浮在消息区之上）。
  *
  * 目录走模块内的一次性意图（`git-graph-intent.ts`），不塞进任何 store：
- * 它只活到目标组件 setup 的那一瞬。`setMainView` 返回 false 表示老壳没有
- * 切换器——此时意图会留在槽里，用户从顶栏手动切过去仍然生效，不必回滚。
+ * 它只活到目标组件 setup 的那一瞬，之后目录切换由面板自己的 chip 负责。
+ *
+ * 用 `setEntryOverlay`（幂等打开）而不是 `toggleEntryOverlay`：面板已开着时
+ * 点另一个仓库的图标，用户要的是"换看那个仓库"，不是"关掉"——toggle 会让
+ * 这一下变成关闭。关闭语义统一交给外壳（点面板外 / Esc），与内置覆盖面板
+ * 一致，不额外造一套。
  */
 function openGraph(directory: string): void {
   setGitGraphIntent(directory);
-  // id 必须与 `index.ts` 的 `mainViews[].id` 一致（`ext:<扩展 id>:<视图 id>`）。
-  setMainView(mainViewId('echo-agent.workspace', 'gitgraph'));
+  // id 必须与 `index.ts` 的 `overlays[].id` 一致（`extension:<扩展 id>:<id>`）。
+  setEntryOverlay(overlayId('echo-agent.workspace', 'gitgraph'));
 }
 
 /**

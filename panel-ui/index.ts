@@ -174,22 +174,24 @@ registerPanelExtension(definePanelExtension({
     when: ({ teamId }) => available(teamId),
     prefetch: ({ teamId, core }) => { ensureWorkspaceSessions(teamId, core); },
   }],
-  // 主区视图：顶栏一级入口。`when` 与 railCards 同一门控（模块未挂载 / 工具
-  // 不可用时连按钮都不出现）；组件收到的 `sessionId` 是**对话会话 id**，
-  // 工作区 id 由组件自己从投影解析（见 WorkspaceGitGraph.vue）。
-  mainViews: [{
-    id: 'gitgraph',
-    label: 'Git 图',
-    icon: 'network',
-    hint: '提交图：泳道 + 分支标签',
-    component: WorkspaceGitGraph,
-    when: ({ teamId }) => available(teamId),
-  }],
   // 入口按钮（entries）与弹层（overlays）是**两个独立注册面**：只登记 entries
   // 会有按钮但点开无内容（2026-11 事故：编辑时误删这一行）。两处 `id` 必须
   // 都是 `sessions`——点击时 Panel 用 `extension:<id>:sessions` 去 overlays 里
   // 找同 id 的组件。
-  overlays: [{ id: 'sessions', label: '工作区会话', component: WorkspacePanel }],
+  // 提交图是**覆盖面板**而不是主区视图（2026-11 用户明确要求"悬浮在中间主
+  // 窗口"）：看图是"扫一眼就关"的动作，而主区视图会被记成"我现在在做的事"
+  // ——刷新后还停在提交图上、聊天被顶掉，那不是看历史该有的代价。
+  //
+  // `padded: false`：本组件自带标题栏（目录 chips）与唯一的滚动区，外壳再加
+  // 18px 会让标题栏的分隔线不贴边、看着像浮在中间的一条线（与内置「上下文
+  // 占用」面板同一处理）。
+  //
+  // 它**没有**对应的 `entries` 入口：唯一打开方式是哪张卡的哪个目录（目录
+  // 是必需参数），从入口行打开会得到一个不知道该显示谁的空面板。
+  overlays: [
+    { id: 'sessions', label: '工作区会话', component: WorkspacePanel },
+    { id: 'gitgraph', label: '提交图', component: WorkspaceGitGraph, padded: false },
+  ],
   railCards(teamId) {
     // 读一次结构版本号：`workspace` 是**普通对象**（见 workspace-store.ts），
     // 不读它就等于卡片列表不依赖它——回包晚到时会一直沿用首帧算出的空列表，
