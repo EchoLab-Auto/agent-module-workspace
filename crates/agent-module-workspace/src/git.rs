@@ -6,7 +6,7 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::wire::{WorkspaceChangedEntry, WorkspaceGitInfo};
+use crate::wire::{WorkspaceChangedEntry, WorkspaceGitCommit, WorkspaceGitGraph, WorkspaceGitInfo};
 
 /// 单次**本地** `git` 调用的硬超时（`rev-parse` / `status` / `log` 这类）。
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -19,6 +19,23 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(45);
 /// 每类变更明细的条数上限（已暂存 / 已修改 / 未跟踪**各算**）。
 pub const CHANGED_FILES_CAP: usize = 30;
+
+/// 单次 `git log`（提交图）的硬超时。
+///
+/// 10s 而不是 [`GIT_TIMEOUT`] 的 5s：`--all` 要遍历**所有**分支的提交，
+/// 合并历史复杂的仓库（几百个分支 / 几万提交）在冷缓存下明显比 `status` 慢。
+/// 仍然要有上限——面板的「提交图」转圈必须有尽头。
+pub const GIT_GRAPH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 提交图单次最多回传的提交数（面板 `limit` 的上限）。
+///
+/// 400 是"能看清一条历史"与"一次 IPC 别塞太多"的折中：每条约 200 字节
+/// （hash + 父 + 作者 + 时间 + 装饰 + 标题），400 条约 80 KB——面板侧布局
+/// 是 O(行数 × 泳道数)，再多会开始掉帧，而更老的历史本来就该靠翻页。
+pub const GRAPH_COMMITS_CAP: usize = 400;
+
+/// 提交图默认回传条数（面板通常一次一屏：24px 行高 × 800px ≈ 33 行，留余量）。
+pub const GRAPH_COMMITS_DEFAULT: usize = 120;
 
 /// Outcome of one bounded `git` invocation.
 enum GitOutcome {
@@ -334,6 +351,162 @@ pub fn collect_dir_git(directory: &str) -> WorkspaceGitInfo {
     info
 }
 
+// ── 提交图（2026-11：面板的「Git 图」视图） ──────────────────────────────
+
+/// 一次 `git log` 记录内字段分隔符（不可打印，正文里不会出现）。
+const FIELD_SEP: char = '\x1f';
+/// 一次 `git log` 记录之间分隔符（同上：`%s` 里不可能有 RS）。
+const RECORD_SEP: char = '\x1e';
+
+/// 采集一个目录的提交图（`workspace.graph` 用）。
+///
+/// ## 为什么用 `--pretty` 自己定格式，而不是解析 `git log --graph`
+///
+/// `--graph` 的 ASCII 输出是给**等宽终端**看的：泳道用 `|` `/` `\` 拼出来，
+/// 解析它等于把 git 的排版算法反推一遍（还得处理省略号、窄终端折行）。这里
+/// 只取事实（hash / 父 / 作者 / 时间 / 装饰 / 标题），泳道由面板自己算——
+/// 面板要的是可变行高、可点、可主题化的行，ASCII 图一个都给不了。
+///
+/// ## `--all` + `--date-order`
+///
+/// `--all` 才看得见别的分支（否则「图」只有当前分支一条直线，用户想看的分叉
+/// 全在别处）；`--date-order` 让同一时间片内的提交按拓扑关系排，父提交不会
+/// 出现在子提交之前——这正是泳道算法要求的顺序（面板按返回顺序逐行画）。
+///
+/// ## 上限与 `truncated`
+///
+/// 多取一条（`limit + 1`）来判断"还有没有更老的"：只看"取回了 limit 条"是
+/// 不够的，提交数恰好等于 limit 时那是个假阳性。多取的那条只为判断，回传前
+/// 丢掉。
+pub fn collect_dir_graph(directory: &str, limit: usize, skip: usize) -> WorkspaceGitGraph {
+    let limit = limit.clamp(1, GRAPH_COMMITS_CAP);
+    let mut graph = WorkspaceGitGraph {
+        directory: directory.to_string(),
+        ..Default::default()
+    };
+    if !std::path::Path::new(directory).is_dir() {
+        graph.error = Some("目录不存在".into());
+        return graph;
+    }
+    match run_git(directory, &["rev-parse", "--is-inside-work-tree"]) {
+        GitOutcome::Ok(out) if out.trim() == "true" => graph.is_repo = true,
+        GitOutcome::Ok(_) => {
+            graph.error = Some("不是 git 仓库".into());
+            return graph;
+        }
+        GitOutcome::Failed(stderr) => {
+            tracing::debug!(directory = %directory, %stderr, "git repo probe failed");
+            graph.error = Some("不是 git 仓库".into());
+            return graph;
+        }
+        GitOutcome::Unavailable(message) => {
+            graph.error = Some(message);
+            return graph;
+        }
+    }
+
+    // HEAD 与分支：空仓库（尚无提交）里两条都会失败——那是**正常状态**，
+    // 不是错误：面板显示「还没有提交」，而不是红字。
+    if let GitOutcome::Ok(out) = run_git(directory, &["rev-parse", "--verify", "HEAD"]) {
+        let head = out.trim();
+        if !head.is_empty() {
+            graph.head = Some(head.to_string());
+        }
+    }
+    if let GitOutcome::Ok(out) = run_git(directory, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+        let branch = out.trim();
+        if !branch.is_empty() {
+            graph.branch = Some(branch.to_string());
+        }
+    }
+
+    // `-c core.quotepath=false` 与 status 那条同源：作者名 / 标题里的中文不必
+    // 转义（`log` 的 `%an`/`%s` 本来不做路径转义，但装饰里的分支名可能带
+    // 非 ASCII，统一关掉更省心）。
+    let max_count = format!("--max-count={}", limit + 1);
+    let skip_arg = format!("--skip={skip}");
+    let format_arg = format!(
+        "--pretty=format:%H{FIELD_SEP}%P{FIELD_SEP}%an{FIELD_SEP}%aI{FIELD_SEP}%D{FIELD_SEP}%s{RECORD_SEP}"
+    );
+    let args = [
+        "-c",
+        "core.quotepath=false",
+        "log",
+        "--all",
+        "--date-order",
+        &max_count,
+        &skip_arg,
+        &format_arg,
+    ];
+    match run_git_with_timeout(directory, &args, GIT_GRAPH_TIMEOUT) {
+        GitOutcome::Ok(out) => {
+            let mut commits: Vec<WorkspaceGitCommit> = Vec::new();
+            for record in out.split(RECORD_SEP) {
+                // 记录之间 git 会插一个换行（`\x1e` 之后、下一条之前）。
+                let record = record.trim_matches(|c| c == '\n' || c == '\r');
+                if record.is_empty() {
+                    continue;
+                }
+                let mut fields = record.split(FIELD_SEP);
+                let hash = fields.next().unwrap_or("").trim();
+                if hash.is_empty() {
+                    continue;
+                }
+                commits.push(WorkspaceGitCommit {
+                    hash: hash.to_string(),
+                    parents: fields
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect(),
+                    author: fields.next().unwrap_or("").to_string(),
+                    time: fields
+                        .next()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                    refs: fields
+                        .next()
+                        .unwrap_or("")
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    subject: fields.next().unwrap_or("").to_string(),
+                });
+            }
+            // 多取的那一条只用来判断截断，不进结果。
+            if commits.len() > limit {
+                commits.truncate(limit);
+                graph.truncated = true;
+            }
+            graph.commits = commits;
+        }
+        // 空仓库 / 未出生分支：`log` 退出非零（"does not have any commits yet"）。
+        // 有 HEAD 时才可能真是空历史，此时给空列表；否则当成读失败报出来。
+        GitOutcome::Failed(stderr) => {
+            if graph.head.is_none() {
+                tracing::debug!(directory = %directory, %stderr, "git log on empty repo");
+            } else {
+                graph.error = Some(format!("读取提交历史失败：{}", first_line(&stderr)));
+            }
+        }
+        GitOutcome::Unavailable(message) => graph.error = Some(message),
+    }
+    graph
+}
+
+/// 取一段 stderr 的首个非空行（错误提示只该占一行）。
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -537,6 +710,214 @@ mod tests {
         let tmp = std::env::temp_dir().join("echo-workspace-nonrepo");
         std::fs::create_dir_all(&tmp).ok();
         let non_repo = collect_dir_git(tmp.to_str().unwrap());
+        assert!(!non_repo.is_repo);
+        let error = non_repo.error.unwrap_or_default();
+        assert!(
+            error.contains("不是 git 仓库") || error.contains("无法执行 git"),
+            "unexpected: {error}"
+        );
+    }
+
+    // ── 提交图（`collect_dir_graph`） ────────────────────────────────────
+
+    /// 在临时仓库里提交一次（带身份，避免依赖全局 git 配置），返回完整 hash。
+    fn commit_in(root: &std::path::Path, message: &str) -> String {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=测试",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                message,
+            ])
+            .status()
+            .expect("git commit");
+        assert!(status.success(), "git commit failed");
+        head_of(root)
+    }
+
+    /// 取当前 HEAD 的完整 hash（测试断言用）。
+    fn head_of(root: &std::path::Path) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// 用 `commit-tree` 手工搭一个合并提交（不碰工作树，DAG 形状可精确控制）。
+    fn commit_tree(root: &std::path::Path, parents: &[&str], message: &str) -> String {
+        // 空树 hash 是常量：不需要 index，也不引入任何文件。
+        let mut args = vec![
+            "-C".to_string(),
+            root.to_string_lossy().to_string(),
+            "-c".to_string(),
+            "user.name=测试".to_string(),
+            "-c".to_string(),
+            "user.email=t@example.com".to_string(),
+            "commit-tree".to_string(),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string(),
+        ];
+        for parent in parents {
+            args.push("-p".to_string());
+            args.push((*parent).to_string());
+        }
+        args.push("-m".to_string());
+        args.push(message.to_string());
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .output()
+            .expect("git commit-tree");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// 线性历史：新 → 旧、父指针接得上、HEAD 与分支名都在。
+    #[test]
+    fn graph_reports_linear_history_newest_first() {
+        let root = scratch_repo("graph-linear");
+        git_in(&root, &["checkout", "-q", "-b", "main"]);
+        let first = commit_in(&root, "第一条");
+        let second = commit_in(&root, "第二条");
+        let third = commit_in(&root, "第三条");
+
+        let graph = collect_dir_graph(root.to_str().unwrap(), 20, 0);
+        assert!(graph.is_repo, "{graph:?}");
+        assert_eq!(graph.head.as_deref(), Some(third.as_str()));
+        assert_eq!(graph.branch.as_deref(), Some("main"));
+        assert_eq!(
+            graph.commits.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(),
+            vec![third.as_str(), second.as_str(), first.as_str()],
+            "提交必须新 → 旧"
+        );
+        assert_eq!(graph.commits[0].parents, vec![second.clone()]);
+        assert_eq!(graph.commits[1].parents, vec![first.clone()]);
+        assert!(graph.commits[2].parents.is_empty(), "根提交没有父");
+        assert_eq!(graph.commits[0].subject, "第三条");
+        assert_eq!(graph.commits[0].author, "测试");
+        assert!(graph.commits[0].time.is_some(), "应当带上作者时间");
+        // 装饰里应当有 HEAD 指向的当前分支。
+        assert!(
+            graph.commits[0].refs.iter().any(|r| r.contains("main")),
+            "refs: {:?}",
+            graph.commits[0].refs
+        );
+        assert!(!graph.truncated);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `limit` 是硬上限，且**多取一条**判断截断（恰好等于上限时不能误报）。
+    #[test]
+    fn graph_caps_commits_and_flags_truncation() {
+        let root = scratch_repo("graph-cap");
+        git_in(&root, &["checkout", "-q", "-b", "main"]);
+        for index in 0..5 {
+            commit_in(&root, &format!("c{index}"));
+        }
+
+        let capped = collect_dir_graph(root.to_str().unwrap(), 2, 0);
+        assert_eq!(capped.commits.len(), 2);
+        assert!(capped.truncated, "取满上限时必须标记还有更老的");
+
+        // 正好取完：5 条上限取 5 条 → 不能再报 truncated（假阳性会让面板
+        // 一直显示「还有更多」，点了却是空的）。
+        let exact = collect_dir_graph(root.to_str().unwrap(), 5, 0);
+        assert_eq!(exact.commits.len(), 5);
+        assert!(!exact.truncated);
+
+        // 超过总数也一样。
+        let over = collect_dir_graph(root.to_str().unwrap(), 50, 0);
+        assert_eq!(over.commits.len(), 5);
+        assert!(!over.truncated);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `skip` 用于「再取更多」：从第 N 条开始，顺序不变。
+    #[test]
+    fn graph_skips_older_commits() {
+        let root = scratch_repo("graph-skip");
+        git_in(&root, &["checkout", "-q", "-b", "main"]);
+        let mut hashes = Vec::new();
+        for index in 0..4 {
+            hashes.push(commit_in(&root, &format!("c{index}")));
+        }
+        hashes.reverse(); // 新 → 旧
+
+        let page2 = collect_dir_graph(root.to_str().unwrap(), 2, 2);
+        assert_eq!(
+            page2.commits.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(),
+            vec![hashes[2].as_str(), hashes[3].as_str()]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 分叉 + 合并：`--all` 必须带上别的分支，合并提交必须有两个父。
+    #[test]
+    fn graph_includes_other_branches_and_merge_parents() {
+        let root = scratch_repo("graph-merge");
+        git_in(&root, &["checkout", "-q", "-b", "main"]);
+        let base = commit_tree(&root, &[], "base");
+        let left = commit_tree(&root, &[&base], "left");
+        let right = commit_tree(&root, &[&base], "right");
+        let merge = commit_tree(&root, &[&left, &right], "merge");
+        git_in(&root, &["update-ref", "refs/heads/main", &merge]);
+        git_in(&root, &["update-ref", "refs/heads/side", &right]);
+        git_in(&root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+        let graph = collect_dir_graph(root.to_str().unwrap(), 20, 0);
+        assert_eq!(graph.head.as_deref(), Some(merge.as_str()));
+        let merge_row = graph
+            .commits
+            .iter()
+            .find(|c| c.hash == merge)
+            .unwrap_or_else(|| panic!("merge 提交必须在图里：{graph:?}"));
+        assert_eq!(merge_row.parents, vec![left.clone(), right.clone()]);
+        // 另一个分支的提交也在（`--all`），且带上了分支名装饰。
+        assert!(
+            graph.commits.iter().any(|c| c.hash == right),
+            "side 分支的提交必须出现在图里：{graph:?}"
+        );
+        assert!(
+            graph
+                .commits
+                .iter()
+                .any(|c| c.refs.iter().any(|r| r.contains("side"))),
+            "分支名必须出现在某个提交的装饰里"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 空仓库：没有提交是**正常状态**，不该报错（否则面板会显示红字）。
+    #[test]
+    fn graph_on_empty_repo_has_no_commits_and_no_error() {
+        let root = scratch_repo("graph-empty");
+        let graph = collect_dir_graph(root.to_str().unwrap(), 20, 0);
+        assert!(graph.is_repo);
+        assert!(graph.commits.is_empty());
+        assert!(graph.head.is_none(), "空仓库没有 HEAD 提交");
+        assert!(graph.error.is_none(), "空仓库不是错误：{graph:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 非仓库 / 目录不存在：`is_repo=false` + 明确原因（面板照原话显示）。
+    #[test]
+    fn graph_reports_non_repo_and_missing_dir() {
+        let missing = collect_dir_graph("/nonexistent/echo-graph-test", 20, 0);
+        assert!(!missing.is_repo);
+        assert!(missing.error.unwrap_or_default().contains("目录不存在"));
+
+        let tmp = std::env::temp_dir().join("echo-workspace-graph-nonrepo");
+        std::fs::create_dir_all(&tmp).ok();
+        let non_repo = collect_dir_graph(tmp.to_str().unwrap(), 20, 0);
         assert!(!non_repo.is_repo);
         let error = non_repo.error.unwrap_or_default();
         assert!(

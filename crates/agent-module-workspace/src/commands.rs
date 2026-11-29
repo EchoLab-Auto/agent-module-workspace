@@ -27,7 +27,8 @@ use crate::files;
 use crate::git::collect_dir_git;
 use crate::store::{ConversationEntryRemoval, WorkspaceStore};
 use crate::wire::{
-    BrowseRoot, WorkspaceDirectory, WorkspaceFileEntry, WorkspaceGitInfo, WorkspaceSessionInfo,
+    BrowseRoot, WorkspaceDirectory, WorkspaceFileEntry, WorkspaceGitGraph, WorkspaceGitInfo,
+    WorkspaceSessionInfo,
 };
 use crate::ModuleState;
 
@@ -35,10 +36,10 @@ use crate::ModuleState;
 ///
 /// 前 7 条是**面板线协议命令**；接着 2 条是**宿主内部命令**（面板不发它们）：
 /// 宿主原本直接调 store 的两个动作（会话级 API 覆盖的持久化、供应商改名传播）
-/// 现在跨了仓库边界，只能经命令通道回来。最后 2 条是**模块私有方法**
-/// （[`OVERVIEW`] / [`DELETE_CONVERSATION`]）：面板经通用调用通道点名调用，
-/// 宿主协议不新增变体。
-pub const COMMANDS: [&str; 12] = [
+/// 现在跨了仓库边界，只能经命令通道回来。最后 3 条是**模块私有方法**
+/// （[`OVERVIEW`] / [`DELETE_CONVERSATION`] / [`GIT_GRAPH`]）：面板经通用调用
+/// 通道点名调用，宿主协议不新增变体。
+pub const COMMANDS: [&str; 13] = [
     REQUEST_SESSIONS,
     SAVE_SESSION,
     DELETE_SESSION,
@@ -53,6 +54,7 @@ pub const COMMANDS: [&str; 12] = [
     // ── 模块私有方法（通用调用通道 `InvokeModuleOp`）──
     OVERVIEW,
     DELETE_CONVERSATION,
+    GIT_GRAPH,
 ];
 
 // 每个命令名单独具名导出：宿主（Core）要按名字分发其中两条内部命令，
@@ -98,6 +100,21 @@ pub const OVERVIEW: &str = "workspace.overview";
 /// 承担：只删入口（**不发**历史清理钩子）、幂等、落盘成功才提交、拒绝最后一条、
 /// 通道身份退役。
 pub const DELETE_CONVERSATION: &str = "workspace.deleteConversation";
+
+/// **模块私有读方法**：某目录的提交图（面板「Git 图」视图，2026-11）。
+///
+/// ## 为什么走通用调用通道，而不是新开一条 `BackendCommand`
+///
+/// 提交图是**纯读、只给面板看**的能力：模型不需要它（工具表里没有这一项），
+/// 别的宿主也不需要。为它在宿主协议里加一对 `BackendCommand` / `BackendEvent`
+/// 变体，意味着 Core 仓要跟着发版——而 `InvokeModuleOp` 本来就是"模块对面板
+/// 开放的能力"的通道（`workspace.overview` / `workspace.deleteConversation`
+/// 已在这条路上跑），一次请求一次回执，形状正合适。
+///
+/// 代价：回执没有 `request_id`（`ModuleInvokeResult` 只回显 module/method），
+/// 而面板可能同时对两个目录要图。所以 `request_id` 走**载荷**，模块原样
+/// 塞进返回的 JSON 里——面板按它配对，不靠"方法名唯一"这种一并发就崩的假设。
+pub const GIT_GRAPH: &str = "workspace.gitGraph";
 
 /// `workspace` 工具的调用入口名（宿主把工具调用转发到这里）。
 ///
@@ -145,6 +162,8 @@ pub async fn handle(
         other if other == OVERVIEW => overview(state, &payload),
         // 模块私有写方法：与概览同一条通道，但**会**改工作区文档（只删入口）。
         other if other == DELETE_CONVERSATION => delete_conversation_entry(state, &payload),
+        // 模块私有读方法：提交图（跑一条 `git log`，纯读）。
+        other if other == GIT_GRAPH => git_graph(state, &payload).await,
         other => {
             return Some(Err(format!("命令 {other} 被声明但处理器没有认领它")));
         }
@@ -735,6 +754,120 @@ fn remote_git_placeholder(qualified_directory: &str, message: String) -> Workspa
         error: Some(message),
         ..Default::default()
     }
+}
+
+// ── 提交图（模块私有读方法） ──────────────────────────────────────────────
+
+/// 某目录的提交图（[`GIT_GRAPH`]，面板「Git 图」视图）。
+///
+/// ## 目录必须是本会话声明的那些
+///
+/// 面板发过来的 `directory` 不直接拿来跑 `git`：工作区会话是"用户声明的目录
+/// 集合"，让面板用任意字符串指定路径等于把模块变成一个能对文件系统任意目录
+/// 执行 `git log` 的接口——跨机目录还会被误当成相对路径。所以先按
+/// [`WorkspaceDirectory::path`] 比对（末尾斜杠归一），不在集合里就拒绝。
+///
+/// ## 失败为什么回 `Ok` + `error` 字段
+///
+/// `ModuleInvokeResult` 的错误回执**不带** `request_id`（协议只回显 module /
+/// method），面板那边就只能等到超时才收尾。而这张视图的失败大多是**目录级**
+/// 的（不是仓库 / 仓库空 / 跨机不支持 / 会话刚被删掉），完全可以带 id 回去：
+/// 面板立刻显示原因，不必空转 12 秒。真正的传输/内部错误仍走 `Err`。
+async fn git_graph(state: &ModuleState, payload: &Value) -> Result<Value, String> {
+    let team_id = payload
+        .get("team_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| format!("{GIT_GRAPH} 必须指定 team_id（没有默认智能体）"))?;
+    let request_id = match payload.get("request_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if id.is_empty() => None,
+        Some(Value::String(id)) => Some(id.as_str()),
+        Some(_) => return Err(format!("{GIT_GRAPH} 的 request_id 必须是字符串")),
+    };
+    let workspace_id = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| format!("{GIT_GRAPH} 缺少 session_id"))?;
+    let directory = payload
+        .get("directory")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| format!("{GIT_GRAPH} 缺少 directory"))?;
+    // `limit` 缺省 = 一屏多一点；上限由 `collect_dir_graph` 再夹一次（两道
+    // 夹取不是冗余：面板可以传任意数字，这里挡住 u64 → usize 的溢出）。
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|value| value.min(crate::git::GRAPH_COMMITS_CAP as u64) as usize)
+        .unwrap_or(crate::git::GRAPH_COMMITS_DEFAULT);
+    let skip = payload
+        .get("skip")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(0);
+
+    let store = state.store(team_id);
+    let Some(session) = store.get(workspace_id) else {
+        return Ok(graph_reply(
+            directory,
+            request_id,
+            format!("工作区会话 {workspace_id} 不存在"),
+        ));
+    };
+    let requested = directory.trim_end_matches('/');
+    let Some(entry) = session
+        .directories
+        .iter()
+        .find(|candidate| candidate.path().trim_end_matches('/') == requested)
+    else {
+        return Ok(graph_reply(
+            directory,
+            request_id,
+            "该目录不属于这个工作区会话".to_string(),
+        ));
+    };
+    if entry.is_remote() {
+        // 对端采集需要联邦查询里新增一种类型（`QueryKind`），那是宿主协议面
+        // 的改动。这一版明确拒绝而不是静默回空图——用户会以为仓库真的没提交。
+        return Ok(graph_reply(
+            directory,
+            request_id,
+            "跨机目录暂不支持提交图".to_string(),
+        ));
+    }
+    let path = entry.path().to_string();
+    // `spawn_blocking`：`git log` 是同步子进程（最长 10s），不能在 async 任务
+    // 里跑——那会占住一个 runtime 线程，同时点两三个目录就能把事件循环拖慢。
+    let graph = tokio::task::spawn_blocking(move || {
+        crate::git::collect_dir_graph(&path, limit, skip)
+    })
+    .await
+    .map_err(|error| format!("提交图采集失败: {error}"))?;
+    let mut out = serde_json::to_value(&graph)
+        .map_err(|error| format!("提交图序列化失败: {error}"))?;
+    if let Some(request_id) = request_id {
+        out["request_id"] = json!(request_id);
+    }
+    Ok(out)
+}
+
+/// 目录级的失败回执：形状与成功时一致（面板只有一套解析），`error` 里给原因。
+fn graph_reply(directory: &str, request_id: Option<&str>, message: String) -> Value {
+    let graph = WorkspaceGitGraph {
+        directory: directory.to_string(),
+        error: Some(message),
+        ..Default::default()
+    };
+    let mut out = match serde_json::to_value(&graph) {
+        Ok(value) => value,
+        Err(_) => json!({ "directory": directory, "is_repo": false }),
+    };
+    if let Some(request_id) = request_id {
+        out["request_id"] = json!(request_id);
+    }
+    out
 }
 
 // ── 文件浏览 ─────────────────────────────────────────────────────────────
@@ -1504,6 +1637,7 @@ mod command_name_tests {
             RENAME_API_PROFILE,
             OVERVIEW,
             DELETE_CONVERSATION,
+            GIT_GRAPH,
         ];
         assert_eq!(COMMANDS, expected);
     }

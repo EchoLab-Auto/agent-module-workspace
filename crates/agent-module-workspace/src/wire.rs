@@ -173,6 +173,64 @@ pub struct WorkspaceGitInfo {
     pub error: Option<String>,
 }
 
+/// 提交图里的一条提交（`workspace.gitGraph` 的载荷单元，2026-11）。
+///
+/// ## 为什么带 `parents` 而不只给「第几个父」
+///
+/// 泳道布局完全由「谁是谁的父」决定：面板要自己算哪条线并到哪条、哪里分叉。
+/// 让 Core 算好行列位置再传会把这套几何焊死在 Rust 侧——面板想换画法（横排 /
+/// 紧凑模式）就得改协议。传拓扑，画法归面板。
+///
+/// ## 为什么 `refs` 是原样字符串
+///
+/// `git log --pretty=%D` 给的是 `HEAD -> main, origin/main, tag: v1.0` 这种
+/// 混合修饰串，面板按 `HEAD ->` / `tag:` / 含 `/` 分成四类上色。这里**不**预
+/// 分类：分类规则是展示决定，而且以后加一类（比如 `refs/stash`）不该动协议。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceGitCommit {
+    /// 完整 hash（面板自己缩写，缩写长度是展示决定）。
+    pub hash: String,
+    /// 父提交 hash（合并提交有 2 个以上；根提交为空）。
+    #[serde(default)]
+    pub parents: Vec<String>,
+    /// 作者名（`%an`）。
+    #[serde(default)]
+    pub author: String,
+    /// 作者时间（RFC 3339，`%aI`）；取不到为 `None`——不编造时间。
+    #[serde(default)]
+    pub time: Option<String>,
+    /// 装饰（`%D` 原样）：`HEAD -> main`、`origin/main`、`tag: v1.0` 等。
+    #[serde(default)]
+    pub refs: Vec<String>,
+    /// 首行标题（`%s`）。
+    #[serde(default)]
+    pub subject: String,
+}
+
+/// 一个目录的提交图快照（`workspace.gitGraph` 的返回值，经 `ModuleInvokeResult.data`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceGitGraph {
+    pub directory: String,
+    pub is_repo: bool,
+    /// HEAD 指向的提交；空仓库（尚无提交）为 `None`。
+    #[serde(default)]
+    pub head: Option<String>,
+    /// 当前分支名（detached 时 git 回 `HEAD`）。
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// 提交，**新 → 旧**（`--date-order`，面板直接按序渲染）。
+    #[serde(default)]
+    pub commits: Vec<WorkspaceGitCommit>,
+    /// 是否可能还有更老的提交（取回条数达到了上限）。
+    ///
+    /// 面板据此显示「再取更多」；不传的话面板只能靠"这页刚好满了"去猜，
+    /// 而那在提交数正好等于上限时是错的。
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// 文件浏览器中的一个条目。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceFileEntry {
