@@ -53,6 +53,15 @@ const ROW_HEIGHT = 24;
 /** 单次拉取条数：120 条约三屏，再往上滚时用"再取更多"追加。 */
 const GRAPH_LIMIT = 120;
 
+/**
+ * 泳道调色板档数（CSS 里 `--wgg-lane-0` … `--wgg-lane-7`）。
+ *
+ * 8 档是"常见仓库够用"与"颜色仍能互相区分"的交点：正常仓库同时活跃的
+ * 分支是个位数，超过 8 条时按 `lane % 8` 循环——那时相邻泳道仍不同色
+ * （只有相隔 8 条的才会撞，而它们中间隔着 7 条别的线，不会看混）。
+ */
+const LANE_PALETTE = 8;
+
 const props = defineProps<{
   teamId: string | null;
   /** **对话会话 id**（不是工作区 id）；工作区要从投影里解析。 */
@@ -358,6 +367,48 @@ function laneX(lane: number): number {
   return lane * LANE_WIDTH + LANE_WIDTH / 2;
 }
 
+/**
+ * 泳道颜色（按**几何位置**取色，不按分支名、也不用语义色）。
+ *
+ * ## 为什么按 lane 而不是按分支名
+ *
+ * 分支名会变、会重名，而且一条泳道在不同行可能对应不同分支（就是同一条线）。
+ * lane 是纯几何量：同一列从上到下恒为同一个颜色，读者才能"顺着一条线看下去"。
+ *
+ * ## 为什么不用 `--panel-ok / --panel-warn / --panel-err`
+ *
+ * 那三个是有含义的（成功 / 警告 / 错误）。拿它们当"第 3 条泳道"，用户会以为
+ * 那条分支有问题——这是把语义通道借给了纯几何用途。调色板刻意选一组**没有
+ * 既有含义**的分类色（蓝 / 橙 / 青 / 紫 / 品红 / 橄榄 / 深青 / 琥珀），并且
+ * 相邻档位色相拉开最远，因为同时出现的泳道通常只有 2-4 条。
+ *
+ * ## 双主题
+ *
+ * 浅底需要深一些的取值、深底需要亮一些（否则线在背景里糊成一片）。两套值
+ * 定义在 `<style>` 里的 `.wgg` 与 `[data-theme='dark'] .wgg` 上，这里只引用
+ * 变量——组件不判断主题（判断了就会在主题切换的瞬间用错色）。
+ */
+function laneColor(lane: number): string {
+  return `var(--wgg-lane-${lane % LANE_PALETTE})`;
+}
+
+/**
+ * 节点描边 / 填充：颜色只表「属于哪条泳道」，**合并提交用形状表达**（空心环）。
+ *
+ * 此前所有节点都是 accent 色、merge 用 warn 色：两个问题——泳道色一上，
+ * 节点若不跟着泳道走就和自己的线脱节；而 merge 若继续占用一个独立颜色，
+ * "颜色 = 泳道"这条规则就破了。拆成两条正交的视觉通道后：颜色回答"哪条线"，
+ * 填充模式回答"是不是合并点"，谁也不挤谁。
+ */
+function nodeStyle(row: GraphRow): Record<string, string> {
+  const color = laneColor(row.lane);
+  const merge = (row.commit.parents ?? []).length > 1;
+  return {
+    fill: merge ? 'var(--nm-surface-raised)' : color,
+    stroke: merge ? color : 'var(--nm-surface-raised)',
+  };
+}
+
 /** 父边：同一泳道是竖线，换泳道用一段三次曲线（拐点更接近 git 的习惯画法）。 */
 function linkPath(row: GraphRow, link: { lane: number }): string {
   const x1 = laneX(row.lane);
@@ -585,6 +636,7 @@ onBeforeUnmount(() => {
                 :x2="laneX(lane)"
                 y1="0"
                 :y2="ROW_HEIGHT"
+                :style="{ stroke: laneColor(lane) }"
               />
               <!-- 节点上方的半段：分支刚起步（上边界为空）时不画，避免悬空短线 -->
               <line
@@ -594,8 +646,13 @@ onBeforeUnmount(() => {
                 :x2="laneX(item.row.lane)"
                 y1="0"
                 :y2="ROW_HEIGHT / 2"
+                :style="{ stroke: laneColor(item.row.lane) }"
               />
               <!-- 父边：从本行节点下沿连到父提交所在泳道的下边界 -->
+              <!-- 边的颜色取**父提交所在的泳道**（`link.lane`）而不是本行：
+                   一条泳道从上到下是同一条线，颜色跟着它走；跨泳道的 merge
+                   边因此在本行末尾就换成父泳道的颜色，读者能顺着看出它去了
+                   哪一列。取本行色反而会在行边界处换色，正好落在看不清的地方。 -->
               <path
                 v-for="(link, index) in item.row.links"
                 :key="`link-${index}`"
@@ -603,13 +660,15 @@ onBeforeUnmount(() => {
                 :class="{ 'wgg-line--merge': link.merge }"
                 :d="linkPath(item.row, link)"
                 fill="none"
+                :style="{ stroke: laneColor(link.lane) }"
               />
               <circle
                 class="wgg-node"
                 :class="{ 'wgg-node--merge': item.row.commit.parents.length > 1 }"
                 :cx="laneX(item.row.lane)"
                 :cy="ROW_HEIGHT / 2"
-                r="3.5"
+                :r="item.row.commit.parents.length > 1 ? 4.5 : 4"
+                :style="nodeStyle(item.row)"
               />
             </svg>
 
@@ -658,7 +717,28 @@ onBeforeUnmount(() => {
 
 <style scoped>
 /* 主区视图：占满可用高度，列表是唯一滚动区（头部目录 chip 不随滚动消失） */
+/* 泳道调色板（8 档循环，见 script 里的 `laneColor`）。
+ *
+ * 两条硬约束：
+ * 1. **不用语义色**（`--panel-ok/warn/err`）：那三个有含义，拿来当"第 3 条
+ *    泳道"会被读成"这条分支有问题"。这里是一组无既有含义的分类色。
+ * 2. **相邻档位色相拉开**：同时出现的泳道通常只有 2-4 条，最需要区分的是
+ *    相邻两列，而不是"全部 8 个颜色两两可辨"。
+ *
+ * 对比度（实测，图形元素的 UI 下限是 3:1）：浅色档在面板浅底 #eef0f3 上
+ * 3.3~6.6:1、纯白上 3.7~7.6:1；深色档在 #1c1c1c 上 6.3~11:1、在凸起卡片
+ * #242424 上 5.7~10:1。取值刻意避开纯饱和红/绿——它们与 git 语境里的
+ * "失败/通过"暗示撞车；也刻意不用 accent（lime）——那是"当前选中"的语义。
+ */
 .wgg {
+  --wgg-lane-0: #2563eb; /* 蓝 */
+  --wgg-lane-1: #c2410c; /* 橙 */
+  --wgg-lane-2: #0d9488; /* 青绿 */
+  --wgg-lane-3: #7c3aed; /* 紫 */
+  --wgg-lane-4: #c026d3; /* 品红 */
+  --wgg-lane-5: #4d7c0f; /* 橄榄 */
+  --wgg-lane-6: #475569; /* 石板灰 */
+  --wgg-lane-7: #a16207; /* 琥珀 */
   display: flex;
   flex-direction: column;
   /* 两套父容器都要撑满：覆盖面板的 body 是 flex column（`flex: 1` 生效），
@@ -669,6 +749,18 @@ onBeforeUnmount(() => {
   min-height: 0;
   font-size: 12px;
   color: var(--nm-text-primary);
+}
+/* 深色档：同一组色相提高明度（深底上原值糊成一片）。选择器带 data-theme——
+   组件不判断主题，只是让两套取值各自生效（切主题时浏览器直接换变量）。 */
+[data-theme='dark'] .wgg {
+  --wgg-lane-0: #60a5fa;
+  --wgg-lane-1: #fb923c;
+  --wgg-lane-2: #2dd4bf;
+  --wgg-lane-3: #a78bfa;
+  --wgg-lane-4: #e879f9;
+  --wgg-lane-5: #a3e635;
+  --wgg-lane-6: #94a3b8;
+  --wgg-lane-7: #fbbf24;
 }
 
 .wgg-head {
@@ -794,24 +886,33 @@ onBeforeUnmount(() => {
   flex: 0 0 auto;
   overflow: visible;
 }
+/* 线：颜色由模板内联注入（`laneColor`），这里只管形状。
+ *
+ * 2.5px 而不是原来的 1.5px：1.5px 在玻璃底上几乎与分隔线同浓淡，用户的原话是
+ * "那几条线能明显一点"。圆头端点让"节点上方的半段"与父边曲线接得上——平头
+ * 在这两个接缝处会露出半像素的缺口。 */
 .wgg-line {
-  stroke: var(--nm-border-color);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* 穿过本行的其他分支：略降不透明度把视觉焦点留给本行节点，但不降成
+   `--nm-border-subtle`——那样一粗就看不出它是彩色线了。 */
+.wgg-line--through {
+  opacity: 0.8;
+}
+/* merge 边只加粗，不改色：颜色是泳道的身份，改色会破坏"一列一色"。
+   加粗 + 曲线（`linkPath` 的三次贝塞尔）已经足够区分"这条是分叉出去的"。 */
+.wgg-line--merge {
+  stroke-width: 2.75;
+}
+/* 节点：fill / stroke 由 `nodeStyle` 内联给（实心 = 普通提交，空心环 =
+   合并提交）。这里只定描边宽度——它与颜色是两个属性，不冲突。 */
+.wgg-node {
   stroke-width: 1.5;
 }
-.wgg-line--through {
-  stroke: var(--nm-border-subtle);
-}
-.wgg-line--merge {
-  stroke: var(--panel-accent);
-  opacity: 0.65;
-}
-.wgg-node {
-  fill: var(--panel-accent);
-  stroke: var(--nm-surface-raised);
-  stroke-width: 1;
-}
 .wgg-node--merge {
-  fill: var(--panel-warn);
+  stroke-width: 2.25;
 }
 
 .wgg-main {
