@@ -131,6 +131,10 @@ const rowTip = computed(() => {
   if (conflictUnknown(dir)) bits.push('（未回传变更明细，冲突状态未知）');
   if (dir.stash) bits.push(`stash ${dir.stash}`);
   if (dir.last_commit) bits.push(dir.last_commit);
+  // 仓库也可能带 `error`：Core 在 fetch 失败时把原因写进同一个字段（"git fetch
+  // 失败：…"）。不放进提示的话，点了「获取远端」但没连上时用户看不到任何原因
+  // ——转圈停了、基准时间没变，只能靠猜。
+  if (dir.error) bits.push(dir.error);
   // 相对时间放最后：它回答的是"多久以前"，不是"改了什么"。
   if (commitAgo.value) bits.push(commitAgo.value);
   return `${head}\n${bits.join(' · ')}`;
@@ -216,6 +220,12 @@ function onGraphKey(event: KeyboardEvent): void {
       :title="`${conflicts} 个未解决的冲突`"
     >
       !{{ conflicts }}
+    </span>
+    <!-- fetch 失败角标：仓库行也要能看见（`wc-row__err` 只给非仓库行）。
+         用图标不用字符——`⚠` 之类的符号会被样式守卫当成"符号当控件图标"。
+         放在冲突角标之后：冲突永远优先。 -->
+    <span v-if="dir.is_repo && dir.error" class="wgc-warn" :title="dir.error">
+      <PanelIcon name="warning" size="xs" tone="warn" />
     </span>
     <!-- stash 角标：次要信息，用描边而不是实底（不抢冲突的视觉优先级） -->
     <span
@@ -481,6 +491,13 @@ function onGraphKey(event: KeyboardEvent): void {
   color: var(--panel-warn);
   font-size: 10px;
   line-height: 12px;
+}
+/* fetch 失败角标：不占 padding、不加边框——一行里已经有冲突角标那种"实框"，
+   再来一个框会把 11px 的行挤满。图标本身带警示色，足够。 */
+.wgc-warn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
 }
 .wgc-row__count {
   flex: 0 0 auto;

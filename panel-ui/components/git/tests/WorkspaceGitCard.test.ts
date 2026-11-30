@@ -174,7 +174,7 @@ describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
     expect(rowTip).toContain('abc1234 初始提交');
     // 快照到达即收掉加载态（不必等 8s 超时）。刷新控件是图标按钮，
     // 忙碌态看 `aria-busy`（文字在 2026-11 从按钮里撤掉了）。
-    expect(wrapper.find('button').attributes('aria-busy')).toBeUndefined();
+    expect(wrapper.find('.wgc-head__refresh').attributes('aria-busy')).toBeUndefined();
     wrapper.unmount();
   });
 
@@ -329,15 +329,18 @@ describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
       props: { teamId: 'EchoCode', session: workspace() },
     });
     await nextTick();
-    expect(wrapper.find('button').attributes('aria-label')).toBe('刷新 git 状态');
-    expect(wrapper.find('button').attributes('aria-busy')).toBeUndefined();
+    // 按**稳定类**定位，不按位置：卡头自 2026-11 有两个按钮（获取全部 + 刷新），
+    // 原来那句 `find('button')` 会随新增按钮静默指向第一个。
+    const refresh = () => wrapper.find('.wgc-head__refresh');
+    expect(refresh().attributes('aria-label')).toBe('刷新 git 状态');
+    expect(refresh().attributes('aria-busy')).toBeUndefined();
     const before = gitCalls().length;
-    await wrapper.find('button').trigger('click');
+    await refresh().trigger('click');
     expect(gitCalls().length).toBe(before + 1);
 
     state.connected = false;
     await nextTick();
-    expect(wrapper.find('button').attributes('disabled')).toBeDefined();
+    expect(refresh().attributes('disabled')).toBeDefined();
     wrapper.unmount();
     state.connected = true;
   });
@@ -348,11 +351,12 @@ describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
       props: { teamId: 'EchoCode', session: workspace() },
     });
     await nextTick();
-    expect(wrapper.find('button').attributes('aria-busy')).toBe('true');
+    const refresh = () => wrapper.find('.wgc-head__refresh');
+    expect(refresh().attributes('aria-busy')).toBe('true');
     vi.advanceTimersByTime(8000);
     await nextTick();
-    expect(wrapper.find('button').attributes('aria-busy')).toBeUndefined();
-    expect(wrapper.find('button').attributes('aria-label')).toBe('刷新 git 状态');
+    expect(refresh().attributes('aria-busy')).toBeUndefined();
+    expect(refresh().attributes('aria-label')).toBe('刷新 git 状态');
     wrapper.unmount();
     vi.useRealTimers();
   });
@@ -710,15 +714,15 @@ describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
     expect(wrapper.find('.wgc-refresh').attributes('aria-label')).toBe('正在读取该目录的 git 状态');
     expect(wrapper.find('.wgc-refresh').attributes('aria-disabled')).toBe('true');
     expect(wrapper.find('.wgc-refresh__spin').exists()).toBe(true);
-    expect(wrapper.find('button').attributes('aria-label')).toBe('刷新 git 状态');
-    expect(wrapper.find('button').attributes('aria-busy')).toBeUndefined();
+    expect(wrapper.find('.wgc-head__refresh').attributes('aria-label')).toBe('刷新 git 状态');
+    expect(wrapper.find('.wgc-head__refresh').attributes('aria-busy')).toBeUndefined();
     wrapper.unmount();
   });
 
   it('整卡刷新不带 directories（= 全部目录，老 Core 也照旧能用）', async () => {
     const wrapper = mountWith([info({ branch: 'main' })]);
     await nextTick();
-    await wrapper.find('button').trigger('click');
+    await wrapper.find('.wgc-head__refresh').trigger('click');
     const calls = gitCalls();
     expect(calls[calls.length - 1].RequestWorkspaceGitStatus.directories).toBeUndefined();
     wrapper.unmount();
@@ -780,6 +784,114 @@ describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
       expect(wrapper.find('.wgc-fetch').exists()).toBe(false);
       expect(wrapper.find('.wgc-refresh').exists()).toBe(true);
       wrapper.unmount();
+    });
+  });
+
+  /**
+   * 卡头「获取全部远端」（2026-11 用户要求：放在刷新钮左边，一次 fetch 所有仓库）。
+   *
+   * 与行内那个下载图标是同一个动作、不同作用面。三条不变量：
+   *
+   * 1. 发的是 `FetchWorkspaceGit` 且**不带** `directories`（协议里缺省 = 全部，
+   *    Core 侧本来就支持）——带一份目录数组等于前端自己维护一份"全部"，
+   *    会话被编辑后就会漏掉新增的仓库；
+   * 2. 跨机目录（`node://`）不算在内：Core 不 fetch 它们，也不在回包里返回，
+   *    留在等待集合里只会让转圈挂到超时；
+   * 3. 没有可 fetch 的本机仓库时禁用（给一个点了没反应的按钮比禁用更糟）。
+   */
+  describe('卡头「获取全部远端」', () => {
+    it('发 FetchWorkspaceGit 且不带 directories（缺省 = 所有目录）', async () => {
+      const wrapper = mountWith([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main' }),
+        info({ directory: '/srv/b', branch: 'dev', upstream: 'origin/main' }),
+      ]);
+      await nextTick();
+      const beforeGit = gitCalls().length;
+      await wrapper.find('.wgc-head__fetch-all').trigger('click');
+      const calls = fetchCalls();
+      expect(calls.length).toBe(1);
+      expect(calls[0].FetchWorkspaceGit.session_id).toBe('core');
+      expect(calls[0].FetchWorkspaceGit.directories).toBeUndefined();
+      // fetch 的回包本身就是刷新后的快照，不需要再发一次采集。
+      expect(gitCalls().length).toBe(beforeGit);
+      wrapper.unmount();
+    });
+
+    it('按钮在刷新钮左边（同一行、顺序固定）', async () => {
+      const wrapper = mountWith([info({ branch: 'main', upstream: 'origin/main' })]);
+      await nextTick();
+      const actions = wrapper.find('.wgc-head__actions').element;
+      const buttons = [...actions.querySelectorAll('button')];
+      expect(buttons[0].className).toContain('wgc-head__fetch-all');
+      expect(buttons[1].className).toContain('wgc-head__refresh');
+      wrapper.unmount();
+    });
+
+    it('跨机目录不算「本机仓库」；全是跨机时按钮禁用', async () => {
+      const remoteOnly = mountWith([
+        info({ directory: 'node://peer/srv/a', branch: 'main', upstream: 'origin/main' }),
+      ]);
+      await nextTick();
+      expect(remoteOnly.find('.wgc-head__fetch-all').attributes('disabled')).toBeDefined();
+      expect(remoteOnly.find('.wgc-head__fetch-all').attributes('title')).toContain(
+        '没有可获取远端的本机仓库',
+      );
+      remoteOnly.unmount();
+
+      const mixed = mountWith([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main' }),
+        info({ directory: 'node://peer/srv/b', branch: 'dev', upstream: 'origin/main' }),
+      ]);
+      await nextTick();
+      expect(mixed.find('.wgc-head__fetch-all').attributes('disabled')).toBeUndefined();
+      // 提示里写清到底会 fetch 几个（跨机那个不算）
+      expect(mixed.find('.wgc-head__fetch-all').attributes('title')).toContain('全部 1 个本机仓库');
+      mixed.unmount();
+    });
+
+    it('忙碌态各自独立：整卡 fetch 不影响行内「只刷新」的语义', async () => {
+      const wrapper = mountWith([info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main' })]);
+      await nextTick();
+      await wrapper.find('.wgc-head__fetch-all').trigger('click');
+      await nextTick();
+      expect(wrapper.find('.wgc-head__fetch-all').attributes('aria-label')).toBe('正在获取全部远端');
+      expect(wrapper.find('.wgc-head__fetch-all').attributes('aria-busy')).toBe('true');
+      // 整卡按钮不会让"刷新"看起来在忙
+      expect(wrapper.find('.wgc-head__refresh').attributes('aria-busy')).toBeUndefined();
+      wrapper.unmount();
+    });
+
+    it('快照回来即收敛（不永久转圈）', async () => {
+      const wrapper = mountWith([info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main' })]);
+      await nextTick();
+      await wrapper.find('.wgc-head__fetch-all').trigger('click');
+      await nextTick();
+      seed([info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main', ahead: 0 })]);
+      await nextTick();
+      expect(wrapper.find('.wgc-head__fetch-all').attributes('aria-label')).toBe(
+        '获取全部远端（git fetch）',
+      );
+      wrapper.unmount();
+    });
+
+    it('兜底时长按目录数算（3 个仓库 > 50s 也不能被误判成卡住）', async () => {
+      vi.useFakeTimers();
+      const wrapper = mountWith([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main' }),
+        info({ directory: '/srv/b', branch: 'main', upstream: 'origin/main' }),
+        info({ directory: '/srv/c', branch: 'main', upstream: 'origin/main' }),
+      ]);
+      await nextTick();
+      await wrapper.find('.wgc-head__fetch-all').trigger('click');
+      // 50s + 2 × 45s = 140s；第 60s 时仍应在转（固定 50s 兜底会在这里误收）
+      vi.advanceTimersByTime(60_000);
+      await nextTick();
+      expect(wrapper.find('.wgc-head__fetch-all').attributes('aria-busy')).toBe('true');
+      vi.advanceTimersByTime(90_000);
+      await nextTick();
+      expect(wrapper.find('.wgc-head__fetch-all').attributes('aria-busy')).toBeUndefined();
+      wrapper.unmount();
+      vi.useRealTimers();
     });
   });
 

@@ -48,6 +48,7 @@ import {
   changedCount,
   conflictCount,
   dupNames,
+  nodeOf,
   parentTail,
   repoSummary,
 } from '../../git-changes';
@@ -75,9 +76,26 @@ const refreshingDirs = ref<Set<string>>(new Set());
  * 计时器在 fetch 上误报超时。
  */
 const fetchingDirs = ref<Set<string>>(new Set());
+/**
+ * 整卡「获取全部远端」正在等哪些目录（与 `fetchingDirs` 交叉，但**分开记**）。
+ *
+ * 为什么不能只看 `fetchingDirs.size`：点单个目录的「获取远端」也会进那个集合，
+ * 那样卡头按钮会跟着转起来，看起来像"全都在 fetch"。这里只装整卡请求钉住的
+ * 目录，收敛一个摘一个，摘空了按钮就停。
+ */
+const fetchAllKeys = ref<Set<string>>(new Set());
+const fetchingAll = computed(() => fetchAllKeys.value.size > 0);
 /** fetch 的兜底计时器：Core 侧每个目录最多 45s，这里留一点余量。 */
 let fetchTimer: number | undefined;
 const FETCH_TIMEOUT_MS = 50_000;
+/**
+ * Core 侧**单个目录** fetch 的硬超时（`git::GIT_FETCH_TIMEOUT`）。
+ *
+ * 卡头「获取全部」是逐目录**串行**执行的，所以最坏耗时是 `N × 45s`。用一个
+ * 固定的 50s 兜底会让 5 个仓库的那次 fetch 在半路被误判成"卡住了"——转圈
+ * 提前停，而数据其实还在路上。兜底时长得按目录数算。
+ */
+const FETCH_PER_DIR_MS = 45_000;
 
 /**
  * 本次整卡刷新是否在等"任何一个回包"。
@@ -139,6 +157,16 @@ const dirs = computed<WorkspaceGitInfo[]>(() => {
 
 /** 行展开 / 类别开关（规则见 `git-expansion.ts`）。 */
 const expansion = useGitExpansion(dirs);
+
+/**
+ * 卡头「获取全部远端」的作用对象：**本机**仓库。
+ *
+ * 只算 `is_repo` 是因为非仓库跑 fetch 只会拿到一行错误；剔掉 `node://` 是因为
+ * 那类目录 Core 根本不 fetch（它得在对端跑），留在等待集合里只会让转圈挂到超时。
+ */
+const fetchableDirs = computed(() =>
+  dirs.value.filter((dir) => dir.is_repo && !nodeOf(dir.directory)),
+);
 
 /**
  * 发一次 git 状态请求。
@@ -233,6 +261,53 @@ function requestFetch(directory: string): void {
 }
 
 /**
+ * 对**全部本机仓库**执行 `git fetch`（卡头的按钮）。
+ *
+ * ## 为什么不复用 `requestFetch(directory)`
+ *
+ * 那条命令带 `directories: [目录]`，注定只能一个。这里按协议约定**不传**
+ * `directories`——缺省 = 所有目录，Core 侧本来就支持（`select_directories`
+ * 的 `None` 分支），是面板一直没用上。不传还顺手解决了"哪些算全部"的判定：
+ * 目录集合会随会话编辑变化，前端算一次就发，比 Core 自己读会话少一次漂移机会。
+ *
+ * ## 跨机目录
+ *
+ * Core 会跳过 `node://` 目录（fetch 得在对端跑，这一版不支持），并且**不在
+ * 回包里返回它们**——`applyGit` 是按目录合并的，所以那些行会保持原样，不会
+ * 被清空成"不是仓库"。前端这边只把它们从"要等哪些目录"里剔掉，否则它们的
+ * 序号永远不推进，转圈会一直挂到超时。
+ *
+ * ## 兜底时长为 N × 45s
+ *
+ * 见 [`FETCH_PER_DIR_MS`]：串行执行，固定 50s 会误杀多仓库。
+ */
+function requestFetchAll(): void {
+  const session = props.session;
+  if (!state.connected || !props.teamId || !session || fetchingAll.value) return;
+  const targets = fetchableDirs.value;
+  if (!targets.length) return;
+  const keys = targets.map((dir) => normalizeDir(dir.directory));
+  fetchingDirs.value = new Set([...fetchingDirs.value, ...keys]);
+  fetchAllKeys.value = new Set(keys);
+  for (const key of keys) {
+    requestedRev.set(key, gitDirRevision(state.activeRegion, props.teamId, session.id, key));
+  }
+  sendCommand({
+    FetchWorkspaceGit: {
+      team_id: props.teamId,
+      session_id: session.id,
+      // 不传 `directories` = 所有目录（协议约定，见函数注释）。
+    },
+  });
+  window.clearTimeout(fetchTimer);
+  fetchTimer = window.setTimeout(() => {
+    // 事件丢了也要收敛：否则卡头按钮会一直转，行上的「获取远端」也停不下来。
+    fetchingDirs.value = new Set();
+    fetchAllKeys.value = new Set();
+  }, FETCH_TIMEOUT_MS + (keys.length - 1) * FETCH_PER_DIR_MS);
+}
+
+/**
  * 打开「提交图」覆盖面板（悬浮在消息区之上）。
  *
  * 目录走模块内的一次性意图（`git-graph-intent.ts`），不塞进任何 store：
@@ -279,6 +354,12 @@ watch(workspaceRevision, () => {
   if (fetchingDirs.value.size) {
     const next = converge(fetchingDirs.value);
     if (next.size !== fetchingDirs.value.size) fetchingDirs.value = next;
+  }
+  // 卡头「获取全部」的转圈单独收敛：它的完成条件是**它钉住的那批目录**都推进了
+  // （Core 是串行 fetch 完才发一条快照，所以实际上是同时推进的）。
+  if (fetchAllKeys.value.size) {
+    const next = converge(fetchAllKeys.value);
+    if (next.size !== fetchAllKeys.value.size) fetchAllKeys.value = next;
   }
 });
 
@@ -370,18 +451,47 @@ onBeforeUnmount(() => {
       <!-- 图标钮走库的 `ghost` + `square`（2026-11）：透明底跟随卡片底色、26px
            方钮，与 Shell / 当前会话 / 文件浏览器的卡头按钮同一档。此前是
            `variant="glass"` 32px——玻璃底比卡片亮一块，且四处尺寸不一。 -->
-      <NeumorphismButton
-        :size="26"
-        variant="ghost"
-        shape="square"
-        :loading="loading"
-        :disabled="loading || !state.connected || !session"
-        :aria-label="loading ? '正在读取 git 状态' : '刷新 git 状态'"
-        :title="loading ? '正在读取…' : '重新读取各目录的 git 状态'"
-        @click="request()"
-      >
-        <PanelIcon name="refresh" size="sm" />
-      </NeumorphismButton>
+      <div class="wgc-head__actions">
+        <!-- 「获取全部远端」：与行内那个下载图标是**同一个动作**、不同作用面
+             （这里 = 所有本机仓库）。放在刷新钮左边，因为"先连远端拿新基准，
+             再读本地状态"是这件事的自然顺序，而刷新是 fetch 之后才需要补的动作。
+             跨机目录不算在内（Core 不 fetch 它们），没有可 fetch 的仓库时禁用
+             ——给一个点了没反应的按钮比禁用更糟。 -->
+        <NeumorphismButton
+          class="wgc-head__fetch-all"
+          :size="26"
+          variant="ghost"
+          shape="square"
+          :loading="fetchingAll"
+          :disabled="
+            fetchingAll || loading || !state.connected || !session || !fetchableDirs.length
+          "
+          :aria-label="fetchingAll ? '正在获取全部远端' : '获取全部远端（git fetch）'"
+          :title="
+            fetchingAll
+              ? '正在逐个连远端…'
+              : fetchableDirs.length
+                ? `对全部 ${fetchableDirs.length} 个本机仓库执行 git fetch —— 更新 ahead/behind 的基准`
+                : '没有可获取远端的本机仓库'
+          "
+          @click="requestFetchAll()"
+        >
+          <PanelIcon name="download" size="sm" />
+        </NeumorphismButton>
+        <NeumorphismButton
+          class="wgc-head__refresh"
+          :size="26"
+          variant="ghost"
+          shape="square"
+          :loading="loading"
+          :disabled="loading || !state.connected || !session"
+          :aria-label="loading ? '正在读取 git 状态' : '刷新 git 状态'"
+          :title="loading ? '正在读取…' : '重新读取各目录的 git 状态'"
+          @click="request()"
+        >
+          <PanelIcon name="refresh" size="sm" />
+        </NeumorphismButton>
+      </div>
     </div>
 
     <p v-if="!session" class="muted wgc-empty">（当前没有激活的工作区会话）</p>
@@ -448,6 +558,13 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 8px;
 }
+.wgc-head__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
 .wgc-title {
   display: inline-flex;
   align-items: center;
