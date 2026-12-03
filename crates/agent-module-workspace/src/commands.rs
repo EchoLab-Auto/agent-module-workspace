@@ -9,12 +9,24 @@
 //! 3. **事件**：宿主侧发布（`emit`）变成模块发**模块事件**（见 `lib.rs` 的
 //!    协议说明），由宿主翻译成 `BackendEvent` 与会话子系统动作。
 //!
-//! 另有 2 条**模块私有方法**（[`OVERVIEW`] / [`DELETE_CONVERSATION`]）：不走
+//! 另有 5 条**模块私有方法**（[`OVERVIEW`] / [`DELETE_CONVERSATION`] /
+//! [`GIT_GRAPH`] / [`SAVE_SESSION_OP`] / [`DELETE_SESSION_OP`]）：不走
 //! 宿主 `BackendCommand` 词汇表，面板经通用调用通道
 //! `InvokeModuleOp { module, method, payload }` 点名调用，结果作为
 //! `ModuleInvokeResult.data` 原样返回——宿主只搬运，不认识 `workspaces` /
-//! `conversations` 这些字段。删除默认走 [`DELETE_CONVERSATION`]（只删入口、
-//! 保留历史），宿主协议不新增变体。
+//! `conversations` 这些字段。
+//!
+//! ## 写操作为什么有两条路（2026-12）
+//!
+//! 会话增删**曾经只有** [`SAVE_SESSION`] / [`DELETE_SESSION`] 两条宿主命令，
+//! 它们回 `Value::Null`：面板发出去就再也拿不到「成没成、为什么不成」，只能
+//! 靠列表广播猜（新建时 Core 生成的 slug id 面板根本预知不到，于是必然"超时"）。
+//! 现在面板改走 [`SAVE_SESSION_OP`] / [`DELETE_SESSION_OP`]：同一条通用调用
+//! 通道、回执带 `request_id` + 业务结果 + 落盘后的会话。
+//!
+//! 旧的两条宿主命令**保留**（线协议词汇表不动、其它宿主还能用），只是本仓的
+//! 面板不再发它们；两条路的 store 语义完全一致（都进 [`WorkspaceStore::upsert`]
+//! / [`WorkspaceStore::delete`]），所以不会出现"同一动作两套规则"。
 //!
 //! `team_id` 语义仍是**必填**（去主智能体后没有默认人格），缺失即报错。
 
@@ -34,12 +46,12 @@ use crate::ModuleState;
 
 /// 本模块处理的命令（`Contribution::Command` 的 `name`）。
 ///
-/// 前 7 条是**面板线协议命令**；接着 2 条是**宿主内部命令**（面板不发它们）：
+/// 前 8 条是**面板线协议命令**；接着 2 条是**宿主内部命令**（面板不发它们）：
 /// 宿主原本直接调 store 的两个动作（会话级 API 覆盖的持久化、供应商改名传播）
-/// 现在跨了仓库边界，只能经命令通道回来。最后 3 条是**模块私有方法**
-/// （[`OVERVIEW`] / [`DELETE_CONVERSATION`] / [`GIT_GRAPH`]）：面板经通用调用
-/// 通道点名调用，宿主协议不新增变体。
-pub const COMMANDS: [&str; 13] = [
+/// 现在跨了仓库边界，只能经命令通道回来。最后 5 条是**模块私有方法**
+/// （[`OVERVIEW`] / [`DELETE_CONVERSATION`] / [`GIT_GRAPH`] / [`SAVE_SESSION_OP`] /
+/// [`DELETE_SESSION_OP`]）：面板经通用调用通道点名调用，宿主协议不新增变体。
+pub const COMMANDS: [&str; 15] = [
     REQUEST_SESSIONS,
     SAVE_SESSION,
     DELETE_SESSION,
@@ -55,6 +67,8 @@ pub const COMMANDS: [&str; 13] = [
     OVERVIEW,
     DELETE_CONVERSATION,
     GIT_GRAPH,
+    SAVE_SESSION_OP,
+    DELETE_SESSION_OP,
 ];
 
 // 每个命令名单独具名导出：宿主（Core）要按名字分发其中两条内部命令，
@@ -100,6 +114,44 @@ pub const OVERVIEW: &str = "workspace.overview";
 /// 承担：只删入口（**不发**历史清理钩子）、幂等、落盘成功才提交、拒绝最后一条、
 /// 通道身份退役。
 pub const DELETE_CONVERSATION: &str = "workspace.deleteConversation";
+
+/// **模块私有写方法**：新建 / 更新工作区会话，回执带**落盘后**的会话。
+///
+/// 存在的理由只有一个：**回执**。[`SAVE_SESSION`] 回 `Value::Null`，面板发出
+/// 去就只剩"猜"——新建时 id 由 Core 侧 `slugify(name)` 生成，面板在广播到达
+/// 前根本不知道它会叫什么，于是只能靠超时收场（2026-12 实测：工作区建成了、
+/// 卡片也出现了，8 秒后照样弹「操作超时」）。
+///
+/// ## 语义
+///
+/// - `session` 必填，形状与 [`SAVE_SESSION`] 的 `session` **逐字相同**
+///   （同一个 [`WorkspaceStore::upsert`]，不复制规则）；
+/// - `result` = `created` / `updated` / `rejected`（业务拒绝，见下）。
+///   `created` 的判定在调用前按「id 是否为空 / store 里是否已存在」做出——与
+///   store 生成 slug 的条件一致，面板据此决定「关表单」还是「就地更新卡片」；
+/// - `workspace` = store 返回的会话（**含生成的 id**，面板靠它认领新条目）；
+/// - **不额外发 `Error` 事件**：结果已由回执承载，再发一条会让面板同时弹
+///   toast + 显示失败条（与 [`DELETE_CONVERSATION`] 的取舍一致）；
+/// - **业务拒绝是 `Ok`**：名称为空 / 目录超限 / 拒绝复用已退役通道 / 落盘失败
+///   都回 `result: "rejected"` + 模块原话。走 `Err` 的话 Core 会回 `data:null`，
+///   回执里没有 `request_id`，面板配不上对、只能显示「未收到可匹配回执」——
+///   用户最需要的正是那句原因。只有**载荷本身写错**（缺 `team_id` / 缺
+///   `session` / `request_id` 非字符串）才 `Err`，那是调用方的编程错误；
+/// - `request_id` 原样回显，面板按它配对（多窗口并发写时只能靠它）。
+pub const SAVE_SESSION_OP: &str = "workspace.saveSession";
+
+/// **模块私有写方法**：删除工作区会话（幂等），回执带业务结果。
+///
+/// - `deleted` → 真的删掉了（`Ok`）；
+/// - `already_absent` → 目标已不在（**`Ok`，不是错误**）：多窗口各点一次删除
+///   时，第二个窗口看到的不该是红色失败，而是"已经没了"；
+/// - 落盘失败 → `result: "rejected"` + 模块原话（`Ok`，理由见 [`SAVE_SESSION_OP`]）；
+///   缺参（`team_id` / `workspace_id` / 非法 `request_id`）→ `Err`，那是调用方
+///   的编程错误。任何失败路径的内存与磁盘都不变
+///   （[`WorkspaceStore::delete`] 的候选文档语义）。
+///
+/// 与 [`DELETE_CONVERSATION`] 一样**不发** `Error` 帧：结果由回执承载。
+pub const DELETE_SESSION_OP: &str = "workspace.deleteSession";
 
 /// **模块私有读方法**：某目录的提交图（面板「Git 图」视图，2026-11）。
 ///
@@ -164,6 +216,10 @@ pub async fn handle(
         other if other == DELETE_CONVERSATION => delete_conversation_entry(state, &payload),
         // 模块私有读方法：提交图（跑一条 `git log`，纯读）。
         other if other == GIT_GRAPH => git_graph(state, &payload).await,
+        // 模块私有写方法：会话增删的**带回执**版本（见模块文档「写操作为什么
+        // 有两条路」）。它们与上面两条宿主命令走同一个 store 动作。
+        other if other == SAVE_SESSION_OP => save_session_op(state, &payload),
+        other if other == DELETE_SESSION_OP => delete_session_op(state, &payload),
         other => {
             return Some(Err(format!("命令 {other} 被声明但处理器没有认领它")));
         }
@@ -440,6 +496,131 @@ fn delete_conversation_entry(state: &ModuleState, payload: &Value) -> Result<Val
     if let Some(request_id) = request_id {
         out["request_id"] = json!(request_id);
     }
+    Ok(out)
+}
+
+// ── 会话增删的带回执版本（模块私有写方法）────────────────────────────────
+
+/// 解析模块私有方法必填的 `team_id`。
+///
+/// 与线协议命令不同：那里的 `team_id` 由 `handle` 统一归一化成 `Option`
+/// （缺失时给「该命令必须指定 team_id」），这里**逐字**报出是哪条方法缺参——
+/// 面板把 `ModuleInvokeResult.error` 原样显示给用户，错误里带方法名才好排查。
+/// 四种「缺」形态（字段不存在 / `null` / 空串 / 非字符串）都收敛到同一条。
+fn required_team_id<'a>(payload: &'a Value, method: &str) -> Result<&'a str, String> {
+    payload
+        .get("team_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| format!("{method} 必须指定 team_id（没有默认智能体）"))
+}
+
+/// 解析模块私有方法的可选 `request_id`（回显用）。
+///
+/// 非字符串**明确报错**而不是静默丢弃：调用方在等这个 id 配对，丢掉它只会让
+/// 面板等到超时才说「未收到可匹配回执」，掩盖了真正的原因（载荷写错）。
+fn optional_request_id<'a>(payload: &'a Value, method: &str) -> Result<Option<&'a str>, String> {
+    match payload.get("request_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if id.is_empty() => Ok(None),
+        Some(Value::String(id)) => Ok(Some(id.as_str())),
+        Some(_) => Err(format!("{method} 的 request_id 必须是字符串")),
+    }
+}
+
+/// 把 `request_id` 塞进回执（只在调用方给了的时候）。
+fn with_request_id(out: &mut Value, request_id: Option<&str>) {
+    if let Some(request_id) = request_id {
+        out["request_id"] = json!(request_id);
+    }
+}
+
+/// 新建 / 更新工作区会话（模块私有写方法 [`SAVE_SESSION_OP`]）。
+///
+/// 与宿主命令 [`save_session`] 的区别只在**回执**：这里把 store 返回的会话
+/// 原样带回，面板因此能拿到 Core 生成的 slug id（`created` 时它必然与请求里的
+/// 空 id 不同），不必再靠"列表里有没有 id === 'new' 的条目"这种不可能成立的
+/// 猜法。语义本身零复制：仍然只有 [`WorkspaceStore::upsert`] 一套规则
+/// （名称 trim / 目录规范化去重 / 上限 / 退役通道拒绝 / 元数据编辑保留对话）。
+///
+/// `result` 的判定放在 upsert **之前**（`creating`）：id 为空 = 必然新建；id
+/// 非空但 store 里没有 = 也是新建（面板从 JSON 导入了一份带 id 的新档）。
+/// 判定与 store 内部 `session.id.trim().is_empty()` 的生成条件一致，不会出现
+/// 「说是 created，实际覆盖了别人」——upsert 成功即代表写入生效，两者不冲突。
+fn save_session_op(state: &ModuleState, payload: &Value) -> Result<Value, String> {
+    let team_id = required_team_id(payload, SAVE_SESSION_OP)?;
+    let request_id = optional_request_id(payload, SAVE_SESSION_OP)?;
+    let session: WorkspaceSessionInfo = match payload.get("session") {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|e| format!("{SAVE_SESSION_OP} 的 session 解析失败: {e}"))?,
+        None => return Err(format!("{SAVE_SESSION_OP} 缺少 session")),
+    };
+    let store = state.store(team_id);
+    let creating = session.id.trim().is_empty() || store.get(session.id.trim()).is_none();
+    let mut out = match store.upsert(session) {
+        Ok(saved) => {
+            let result = if creating { "created" } else { "updated" };
+            let message = if creating {
+                format!("已创建工作区「{}」（{}）", saved.name, saved.id)
+            } else {
+                format!("已保存工作区「{}」（{}）", saved.name, saved.id)
+            };
+            json!({
+                "team_id": team_id,
+                "workspace_id": saved.id,
+                "result": result,
+                "workspace": saved,
+                "message": message,
+            })
+        }
+        // 业务拒绝（名称为空 / 目录超限 / 拒绝复用已退役通道 / 落盘失败）是
+        // **`Ok` + `result: "rejected"`**，不是 `Err`：Core 对 `Err` 统一回
+        // `data: null`，那样回执里就没有 `request_id`，面板永远配不上对，只能
+        // 报「未收到可匹配回执」——把用户最需要的那句原因（模块原话）丢掉。
+        // 与 `DELETE_CONVERSATION` 的 `refused_last_conversation` 同一取舍。
+        Err(message) => json!({
+            "team_id": team_id,
+            "workspace_id": Value::Null,
+            "result": "rejected",
+            "workspace": Value::Null,
+            "message": message,
+        }),
+    };
+    with_request_id(&mut out, request_id);
+    Ok(out)
+}
+
+/// 删除工作区会话（模块私有写方法 [`DELETE_SESSION_OP`]）。
+///
+/// `already_absent` 是 `Ok` 而不是 `Err`：两个窗口各点一次删除时，第二个窗口
+/// 该看到"已经没了"，不是一条红色失败。真正的失败（落盘 / 缺参）才是 `Err`，
+/// 此时 [`WorkspaceStore::delete`] 的候选文档语义保证内存与磁盘都没变。
+fn delete_session_op(state: &ModuleState, payload: &Value) -> Result<Value, String> {
+    let team_id = required_team_id(payload, DELETE_SESSION_OP)?;
+    let request_id = optional_request_id(payload, DELETE_SESSION_OP)?;
+    let workspace_id = payload
+        .get("workspace_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| format!("{DELETE_SESSION_OP} 缺少 workspace_id"))?
+        .to_string();
+    let store = state.store(team_id);
+    // 落盘失败同样是**业务结果**（`rejected`），理由见 `save_session_op`。
+    let (result, message) = match store.delete(&workspace_id) {
+        Ok(true) => ("deleted", format!("已删除工作区「{workspace_id}」")),
+        Ok(false) => (
+            "already_absent",
+            format!("工作区 {workspace_id} 不存在（可能已在其他窗口删除）"),
+        ),
+        Err(message) => ("rejected", message),
+    };
+    let mut out = json!({
+        "team_id": team_id,
+        "workspace_id": workspace_id,
+        "result": result,
+        "message": message,
+    });
+    with_request_id(&mut out, request_id);
     Ok(out)
 }
 
@@ -1638,6 +1819,8 @@ mod command_name_tests {
             OVERVIEW,
             DELETE_CONVERSATION,
             GIT_GRAPH,
+            SAVE_SESSION_OP,
+            DELETE_SESSION_OP,
         ];
         assert_eq!(COMMANDS, expected);
     }

@@ -7,12 +7,21 @@
 //! Core 以 `WorkspaceSessions` / `WorkspaceGitStatus` 事件回推。
 //! 弹层几何由 ChatView 的 `PanelPopover` 提供。
 //!
-//! 对话 CRUD：新建/改名仍经 `SaveWorkspaceSession` 全量 upsert 会话
+//! ## 写操作一律「回执制」（2026-12）
+//!
+//! 会话增删**不再**发宿主命令 `SaveWorkspaceSession` / `DeleteWorkspaceSession`：
+//! 那两条回 `Value::Null`，面板只能靠列表广播猜成败，而两处猜法都是错的（新建
+//! 猜 `id === 'new'` 永远不成立 → 每次新建必然"超时"；编辑的目标本来就在列表里
+//! → 任何无关广播都算成功）。现在走模块私有写方法
+//! `workspace.saveSession` / `workspace.deleteSession`（同一通用调用通道
+//! `InvokeModuleOp`），回执带 `request_id` + 业务结果 + 落盘后的会话。
+//!
+//! 对话 CRUD：新建/改名经 `workspace.saveSession` 全量 upsert 会话
 //!（conversations 整体替换，面板侧镜像 Core `upsert_conversation` 的
-//! 物化 / slug / legacy 语义）。**删除对话走模块私有写方法**
-//! `workspace.deleteConversation`（通用调用通道 `InvokeModuleOp`）：只删入口、
-//! 聊天历史保留、幂等、拒绝删最后一条；不先发 `ClearHistory`，失败也不退回
-//! 全量 upsert（配对与反馈见 `../workspace-conversation-delete.ts`）。
+//! 物化 / slug / legacy 语义）。**删除对话走** `workspace.deleteConversation`：
+//! 只删入口、聊天历史保留、幂等、拒绝删最后一条；不先发 `ClearHistory`，失败也
+//! 不退回全量 upsert（配对与反馈见 `../workspace-conversation-delete.ts`，
+//! 会话增删的配对在 `../../workspace-writes.ts`）。
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
@@ -42,6 +51,13 @@ import {
   requestConversationDelete,
   retiredConversationIds,
 } from '../../workspace-conversation-delete';
+import {
+  clearSessionWrite,
+  requestSessionDelete,
+  requestSessionSave,
+  sessionWriteResult,
+  sessionWriteRevision,
+} from '../../workspace-writes';
 import { useSessionJsonForm } from './use-session-json-form';
 
 const props = defineProps<{ teamId: string | null }>();
@@ -212,16 +228,21 @@ function save() {
   const applied = jsonDirty.value ? applyJson() : null;
   if (jsonDirty.value && !applied) return;
   if (!formName.value.trim() && !applied?.length) return;
-  if (!beginAction(id ? `save:${id}` : 'save:new')) return;
-  // 批量（仅新建）：JSON 里有多份 → 逐条提交。全部命令在同一 tick 发出，
-  // 无需逐条等待；Core 对每条都会广播一次 `WorkspaceSessions`。
+  // 批量（仅新建）：JSON 里有多份 → 逐条提交。每条都是独立的写请求，
+  // 回执逐条配对（任一失败立刻提示，全部成功才关表单）。
   if (!id && applied && applied.length > 1) {
+    if (!beginAction('save:new')) return;
+    const requests: PendingWrite[] = [];
     for (const session of applied) {
-      sendCommand({ SaveWorkspaceSession: { team_id: props.teamId, session } });
+      const requestId = requestSessionSave(props.teamId, state.activeRegion ?? null, session);
+      if (!requestId) {
+        finishAction();
+        actionError.value = '无法路由到 Core（未连接，或尚未确定该人格所属运行区域）';
+        return;
+      }
+      requests.push({ requestId, purpose: 'save' });
     }
-    finishAction();
-    editing.value = null;
-    actionNotice.value = `已提交 ${applied.length} 个工作区（逐条落盘；个别失败会单独提示）`;
+    pendingWrites.value = requests;
     return;
   }
   const existing = id ? sessions.value.find((s) => s.id === id) : undefined;
@@ -232,12 +253,22 @@ function save() {
     description: (applied?.[0]?.description ?? formDescription.value).trim(),
     directories: applied?.[0]?.directories
       ?? formDirs.value.split('\n').map((line) => line.trim()).filter(Boolean),
-    // SaveWorkspaceSession 是**全量替换**：元数据编辑不能擦掉对话；只有 JSON
-    // 明确给了 conversations 才替换（空数组在 Core 侧同样解释为「未提供」）。
+    // 写方法同样是**全量替换**：元数据编辑不能擦掉对话；只有 JSON 明确给了
+    // conversations 才替换（空数组在 Core 侧同样解释为「未提供」）。
     conversations: formConversations.value ?? existing?.conversations ?? [],
     last_conversation: formLastConversation.value ?? existing?.last_conversation ?? null,
   };
-  sendCommand({ SaveWorkspaceSession: { team_id: props.teamId, session } });
+  // 新建时 `id` 是空串：Core 会按名称生成 slug。这条请求的回执会带回生成的
+  // id —— 这就是「不再靠列表里找 id === 'new' 猜成功」的全部理由。
+  // **先占位再发**：`beginAction` 是单飞闸门，反了会在"已有动作在飞"时白发一条。
+  if (!beginAction(id ? `save:${id}` : 'save:new')) return;
+  const requestId = requestSessionSave(props.teamId, state.activeRegion ?? null, session);
+  if (!requestId) {
+    finishAction();
+    actionError.value = '无法路由到 Core（未连接，或尚未确定该人格所属运行区域）';
+    return;
+  }
+  pendingWrites.value = [{ requestId, purpose: 'save' }];
 }
 
 // ── 目录选择器（2026-10）：浏览本机/联邦节点目录树挑选 ──
@@ -272,6 +303,83 @@ function onPickDirectory(path: string) {
   pickerOpen.value = false;
 }
 
+// ── 会话写入（2026-12：改走带回执的模块私有写方法）──
+//
+// 这里曾经全部靠**列表广播猜**，两处猜法都是错的：
+// - 新建记成 `save:new`，再找列表里 `id === 'new'` 的条目——Core 生成的 id 是
+//   `slugify(name)`，这个条件永远不成立，于是每次新建都必然在 8 秒后弹「操作
+//   超时」，用户再点一次就多出 `xxx-2`；
+// - 编辑的完成判定是「列表里有没有这个 id」——它本来就在，于是任何一次无关
+//   广播（别的窗口改动 / 点刷新 / 重连重拉）都被当成保存成功。
+/** 一次写入操作的目标用途（决定成功后的收尾动作）。 */
+type WritePurpose = 'save' | 'delete' | 'conversation';
+
+/** 一条在飞的写请求。 */
+interface PendingWrite {
+  requestId: string;
+  purpose: WritePurpose;
+}
+
+/** 正在等回执的写请求（批量导入时有多条；`actionPending` 保证同一时刻只有一批）。 */
+const pendingWrites = ref<PendingWrite[]>([]);
+
+/** 收尾：结束动作、清掉投影，避免条目长期累积。 */
+function settleWrites(): void {
+  for (const item of pendingWrites.value) clearSessionWrite(item.requestId);
+  pendingWrites.value = [];
+  finishAction();
+}
+
+/**
+ * 回执到达 → 收尾。
+ *
+ * 判定规则：
+ * - 任一请求失败（`error`）→ 立刻提示模块原话，**不关表单**（内容留着好重试）；
+ * - 还有请求在飞 → 什么都不做（成功要等全部到齐）；
+ * - 全部成功 → 按用途收尾：新建/编辑关表单、`already_absent` 主动补拉列表。
+ */
+watch(sessionWriteRevision, () => {
+  const list = pendingWrites.value;
+  if (!list.length) return;
+  let ok = 0;
+  let failure: string | null = null;
+  for (const item of list) {
+    const entry = sessionWriteResult(item.requestId);
+    if (!entry || entry.status === 'pending') continue;
+    if (entry.status === 'error') {
+      failure = entry.message ?? '写入失败（模块未给出原因）';
+      break;
+    }
+    ok += 1;
+  }
+  if (failure !== null) {
+    settleWrites();
+    actionError.value = failure;
+    return;
+  }
+  if (ok < list.length) return;
+  // 全部成功：先把结果读出来（settleWrites 会清掉投影）。
+  const finished = list.map((item) => ({
+    purpose: item.purpose,
+    entry: sessionWriteResult(item.requestId),
+  }));
+  settleWrites();
+  const purposes = new Set(finished.map((item) => item.purpose));
+  if (purposes.has('save') || purposes.has('conversation')) {
+    // 保存成功 → 关表单（这正是原先靠"列表里出现这个 id"猜的那一步）。
+    if (editing.value) editing.value = null;
+    const count = finished.filter((item) => item.purpose === 'save').length;
+    const message = finished[finished.length - 1]?.entry?.message ?? null;
+    actionNotice.value = count > 1 ? `已提交 ${count} 个工作区` : message;
+  }
+  if (purposes.has('delete')) {
+    const entry = finished.find((item) => item.purpose === 'delete')?.entry;
+    // `already_absent`：本地快照陈旧（别的窗口刚删过）→ 补拉一次让列表对齐。
+    if (entry?.outcome === 'already_absent') requestSessions();
+    actionNotice.value = entry?.message ?? '已删除工作区';
+  }
+});
+
 // ── 激活 / 删除 ──
 function toggleActive(session: WorkspaceSessionInfo) {
   if (!props.teamId || actionPending.value) return;
@@ -282,18 +390,28 @@ function toggleActive(session: WorkspaceSessionInfo) {
 }
 
 async function remove(session: WorkspaceSessionInfo) {
-  if (!props.teamId || !beginAction(`delete:${session.id}`)) return;
+  if (!props.teamId || actionPending.value) return;
+  // **先确认再占位**：此前 `beginAction` 在确认框之前，用户在框上犹豫 8 秒就会
+  // 弹出「操作超时」、`actionPending` 被清掉（单飞保护失效，可并发删），确认后
+  // 命令照样发出、红字却再也消不掉。
   const ok = await confirmDialog(
     `删除工作区会话「${session.name}」？（不影响磁盘目录与对话历史）`,
     { title: '删除工作区会话', danger: true, confirmText: '删除' },
   );
-  if (!ok) { finishAction(); return; }
-  sendCommand({ DeleteWorkspaceSession: { team_id: props.teamId, id: session.id } });
+  if (!ok) return;
+  if (!beginAction(`delete:${session.id}`)) return;
+  const requestId = requestSessionDelete(props.teamId, state.activeRegion ?? null, session.id);
+  if (!requestId) {
+    finishAction();
+    actionError.value = '无法路由到 Core（未连接，或尚未确定该人格所属运行区域）';
+    return;
+  }
+  pendingWrites.value = [{ requestId, purpose: 'delete' }];
 }
 
 // ── 对话管理（2026-10 多对话）──
-// 新建 / 改名：经 SaveWorkspaceSession 全量 upsert 会话（conversations 整体
-// 替换，镜像 Core upsert_conversation 的物化 / slug / legacy 语义）。
+// 新建 / 改名：写方法 `workspace.saveSession` 全量 upsert 会话（conversations
+// 整体替换，镜像 Core upsert_conversation 的物化 / slug / legacy 语义）。
 // 删除：模块私有写方法 `workspace.deleteConversation`（只删入口、历史保留，
 // 见 `../workspace-conversation-delete.ts`）。
 
@@ -313,21 +431,22 @@ function saveConversations(
 ) {
   if (!props.teamId) return;
   if (actionPending.value || !beginAction(`conversation:${session.id}`)) return;
-  sendCommand({
-    SaveWorkspaceSession: {
-      team_id: props.teamId,
-      session: {
-        ...session,
-        id: session.id,
-        name: session.name,
-        description: session.description ?? '',
-        directories: session.directories ?? [],
-        conversations,
-        last_conversation:
-          lastConversation === undefined ? (session.last_conversation ?? null) : lastConversation,
-      },
-    },
+  const requestId = requestSessionSave(props.teamId, state.activeRegion ?? null, {
+    ...session,
+    id: session.id,
+    name: session.name,
+    description: session.description ?? '',
+    directories: session.directories ?? [],
+    conversations,
+    last_conversation:
+      lastConversation === undefined ? (session.last_conversation ?? null) : lastConversation,
   });
+  if (!requestId) {
+    finishAction();
+    actionError.value = '无法路由到 Core（未连接，或尚未确定该人格所属运行区域）';
+    return;
+  }
+  pendingWrites.value = [{ requestId, purpose: 'conversation' }];
 }
 
 /** 点选对话 = 激活 (工作区, 对话)；已是当前对 → 不重发。 */
@@ -465,19 +584,12 @@ const showSkeleton = computed(
     sessions.value.length === 0 &&
     (sessionsPhase.value === 'pending' || sessionsPhase.value === 'slow'),
 );
-watch(sessions, (list) => {
-  const key = actionPending.value;
-  if (key?.startsWith('save:') || key?.startsWith('delete:') || key?.startsWith('conversation:')) {
-    const id = key.split(':')[1];
-    const confirmed = (key.startsWith('delete:') && !list.some((s) => s.id === id))
-      || (!key.startsWith('delete:') && list.some((s) => s.id === id));
-    if (confirmed) {
-      finishAction();
-      if (key.startsWith('save:')) editing.value = null;
-      if (key.startsWith('conversation:')) convForm.value = null;
-    }
-  }
-}, { deep: true });
+
+// 这里原本有一个 `watch(sessions, …)` 的「靠列表猜成败」收尾块（新建 / 编辑 /
+// 对话改名的 8 秒动作全靠它收敛）。2026-12 起写操作都有回执（见上面的
+// `watch(sessionWriteRevision, …)`），猜法连同它的两个 bug 一并删除：
+// 新建时的 id 由 Core 生成（永远猜不中 → 必然"超时"），编辑目标本来就在列表
+// 里（任何无关广播都算"保存成功"）。
 
 onMounted(() => {
   if (!state.connected) return;

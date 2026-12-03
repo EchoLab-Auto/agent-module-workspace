@@ -47,6 +47,12 @@ import {
   consumeConversationDeleteResult,
   resetConversationDeletes,
 } from '../../../workspace-conversation-delete';
+import {
+  DELETE_SESSION_METHOD,
+  SAVE_SESSION_METHOD,
+  consumeSessionWriteResult,
+  resetSessionWrites,
+} from '../../../workspace-writes';
 
 type Command = Record<string, any>;
 
@@ -101,12 +107,49 @@ function clearCalls(): Command[] {
   return commands().filter((command) => 'ClearHistory' in command);
 }
 
-function saveCalls(): Command[] {
-  return commands().filter((command) => 'SaveWorkspaceSession' in command);
+/**
+ * 构造一条会话写回执。
+ *
+ * `result: "rejected"` 是模块的**业务拒绝**（`ok:true`，带模块原话）：面板按失败
+ * 展示，因为 Core 对 `Err` 回 `data:null`、没有 `request_id`，那样配不上对。
+ */
+function writeResult(
+  method: string,
+  requestId: string,
+  data: Record<string, unknown> | null,
+  options: { ok?: boolean; error?: string } = {},
+): void {
+  consumeSessionWriteResult({
+    ModuleInvokeResult: {
+      module: MODULE_ID,
+      method,
+      ok: options.ok ?? true,
+      data: data === null ? null : { team_id: TEAM, request_id: requestId, ...data },
+      error: options.error,
+    },
+  });
 }
 
+/** 按模块私有方法名取 `InvokeModuleOp` 调用（2026-12：会话增删也走通用调用通道）。 */
+function opCalls(method: string): Command[] {
+  return commands().filter(
+    (command) => 'InvokeModuleOp' in command && command.InvokeModuleOp.method === method,
+  );
+}
+
+/** 会话写（新建 / 编辑 / 对话改名）——曾经的 `SaveWorkspaceSession`。 */
+function saveCalls(): Command[] {
+  return opCalls(SAVE_SESSION_METHOD);
+}
+
+/** 对话入口删除（`workspace.deleteConversation`）。 */
 function deleteCalls(): Command[] {
-  return commands().filter((command) => 'InvokeModuleOp' in command);
+  return opCalls(DELETE_CONVERSATION_METHOD);
+}
+
+/** 整工作区删除（`workspace.deleteSession`）——曾经的 `DeleteWorkspaceSession`。 */
+function deleteWorkspaceCalls(): Command[] {
+  return opCalls(DELETE_SESSION_METHOD);
 }
 
 function lastDeletePayload(): Record<string, any> {
@@ -352,7 +395,9 @@ describe('WorkspacePanel 删除对话（C3b 目标语义）', () => {
     wrapper.unmount();
   });
 
-  it('删整工作区：只发 DeleteWorkspaceSession，不发 ClearHistory（历史保留）', async () => {
+  it('删整工作区：走 workspace.deleteSession 且带 request_id，不发 ClearHistory', async () => {
+    // 2026-12：整工作区删除从宿主命令 `DeleteWorkspaceSession`（回 null，面板只能
+    // 靠列表猜）改走模块私有写方法 —— 回执才能告诉面板「真删了」还是「早就没了」。
     const wrapper = await mountPanel();
     const actions = wrapper.find('.ws-card__actions');
     const remove = actions.findAll('button').find((item) => item.text() === '删除');
@@ -361,9 +406,91 @@ describe('WorkspacePanel 删除对话（C3b 目标语义）', () => {
     await flushPromises();
 
     expect(clearCalls()).toHaveLength(0);
-    const deletes = commands().filter((command) => 'DeleteWorkspaceSession' in command);
+    const deletes = deleteWorkspaceCalls();
     expect(deletes).toHaveLength(1);
-    expect(deletes[0]!.DeleteWorkspaceSession).toEqual({ team_id: TEAM, id: 'proj' });
+    expect(deletes[0]!.InvokeModuleOp.payload.team_id).toBe(TEAM);
+    expect(deletes[0]!.InvokeModuleOp.payload.workspace_id).toBe('proj');
+    expect(typeof deletes[0]!.InvokeModuleOp.payload.request_id).toBe('string');
+    wrapper.unmount();
+  });
+
+  it('删整工作区的回执：deleted → 提示；already_absent → 补拉列表', async () => {
+    const wrapper = await mountPanel();
+    const actions = wrapper.find('.ws-card__actions');
+    const remove = actions.findAll('button').find((item) => item.text() === '删除');
+    await remove!.trigger('click');
+    await flushPromises();
+    const requestId = deleteWorkspaceCalls()[0]!.InvokeModuleOp.payload.request_id as string;
+
+    // `already_absent`（别的窗口刚删过）：不是失败，面板应主动补拉一次权威列表。
+    vi.mocked(sendCommand).mockClear();
+    writeResult(DELETE_SESSION_METHOD, requestId, {
+      workspace_id: 'proj',
+      result: 'already_absent',
+      message: '工作区 proj 不存在（可能已在其他窗口删除）',
+    });
+    await nextTick();
+    expect(
+      commands().filter((command) => 'RequestWorkspaceSessions' in command),
+      'already_absent 要补拉一次列表',
+    ).toHaveLength(1);
+    expect(wrapper.text()).toContain('不存在');
+    wrapper.unmount();
+  });
+
+  it('删除确认框上停留超过动作超时：不再先报"操作超时"（2026-12 核心 bug）', async () => {
+    // 曾经 `beginAction` 在 `confirmDialog` **之前**：用户在框上犹豫 8 秒就会
+    // 弹出「操作超时，请检查连接后重试」并把 `actionPending` 清掉（单飞保护
+    // 失效 → 可以并发删），确认后命令照样发出、红字却再也消不掉。
+    // 现在先确认、再占位。
+    vi.useFakeTimers();
+    let resolveConfirm: (ok: boolean) => void = () => {};
+    mocks.confirmDialog.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { resolveConfirm = resolve; }),
+    );
+    const wrapper = mount(WorkspacePanel, { props: { teamId: TEAM } });
+    await nextTick();
+    vi.mocked(sendCommand).mockClear();
+
+    const actions = wrapper.find('.ws-card__actions');
+    await actions.findAll('button').find((item) => item.text() === '删除')!.trigger('click');
+    // 在确认框上停留 30 秒（远超 8s 的动作超时）。
+    vi.advanceTimersByTime(30_000);
+    await nextTick();
+    expect(wrapper.find('.ws-error').exists(), '确认阶段不该有超时红字').toBe(false);
+    expect(deleteWorkspaceCalls(), '还没确认就不该发删除').toHaveLength(0);
+
+    // 确认之后照常发出，且不会再补一条超时。
+    resolveConfirm(true);
+    await flushPromises();
+    expect(deleteWorkspaceCalls()).toHaveLength(1);
+    // 回执一直不来：7s 时写通道先给**语义化**文案，不是组件那条笼统的
+    // 「操作超时，请检查连接后重试」。
+    vi.advanceTimersByTime(9_000);
+    await nextTick();
+    await nextTick();
+    const error = wrapper.find('.ws-error');
+    expect(error.exists()).toBe(true);
+    expect(error.text()).toContain('未收到可匹配回执');
+    expect(error.text()).not.toContain('请检查连接后重试');
+    wrapper.unmount();
+  });
+
+  it('删整工作区的回执：ok:false → 显示模块原话（不再统一"操作超时"）', async () => {
+    const wrapper = await mountPanel();
+    const actions = wrapper.find('.ws-card__actions');
+    const remove = actions.findAll('button').find((item) => item.text() === '删除');
+    await remove!.trigger('click');
+    await flushPromises();
+    const requestId = deleteWorkspaceCalls()[0]!.InvokeModuleOp.payload.request_id as string;
+
+    writeResult(DELETE_SESSION_METHOD, requestId, {
+      workspace_id: 'proj',
+      result: 'rejected',
+      message: '写盘失败：权限不足',
+    });
+    await nextTick();
+    expect(wrapper.text()).toContain('写盘失败：权限不足');
     wrapper.unmount();
   });
 
@@ -383,7 +510,7 @@ describe('WorkspacePanel 删除对话（C3b 目标语义）', () => {
 
     const saves = saveCalls();
     expect(saves).toHaveLength(1);
-    const sent = saves[0]!.SaveWorkspaceSession;
+    const sent = saves[0]!.InvokeModuleOp.payload as { session: WorkspaceSessionInfo };
     expect(sent.session.name).toBe('Proj 2');
     expect(sent.session.conversations).toEqual(
       (TWO_CONVERSATIONS[0]!.conversations ?? []).map((conv) => ({ ...conv })),
@@ -431,7 +558,8 @@ describe('WorkspacePanel 删除对话（C3b 目标语义）', () => {
 
     const saves = saveCalls();
     expect(saves).toHaveLength(1);
-    const conversations = saves[0]!.SaveWorkspaceSession.session.conversations;
+    const conversations = (saves[0]!.InvokeModuleOp.payload as { session: WorkspaceSessionInfo })
+      .session.conversations;
     expect(conversations).toEqual([
       { id: 'main', name: '主对话', legacy: true },
       // 退役的 'docs' 被跳过；新对话一律 `legacy: false`（显式 `<ws>/<conv>` 通道）。

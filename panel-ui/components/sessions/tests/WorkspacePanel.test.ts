@@ -2,7 +2,8 @@
 //!
 //! 面板按 team 寻址（去主智能体后会话类命令 team_id 必填）：
 //! - 打开面板即请求会话列表（git 状态已迁至边栏 Git 卡片，2026-10）；
-//! - 新建/编辑经 `SaveWorkspaceSession` 提交（目录按行解析为列表）；
+//! - 新建/编辑经模块私有写方法 `workspace.saveSession` 提交（目录按行解析为
+//!   列表）；成败由**回执**决定，不再靠列表广播猜（2026-12）；
 //! - 激活/取消激活经 `ActivateWorkspaceSession`；
 //! - team 未选择时不发任何命令（Core 会拒绝无 team_id 的请求）。
 
@@ -28,6 +29,12 @@ import { releasePending, trackRequest } from '@echo-agent/panel';
 import { sendCommand } from '@echo-agent/panel';
 import type { WorkspaceSessionInfo } from '@echo-agent/panel';
 import { notifyChanged, workspace } from '../../../workspace-store';
+import {
+  MODULE_ID,
+  SAVE_SESSION_METHOD,
+  consumeSessionWriteResult,
+  resetSessionWrites,
+} from '../../../workspace-writes';
 
 function seed(
   sessions: WorkspaceSessionInfo[],
@@ -48,9 +55,39 @@ function seed(
   notifyChanged();
 }
 
+/** 取本面板发出的写请求（`InvokeModuleOp` + 指定模块方法）。 */
+function writeOps(method: string) {
+  return vi.mocked(sendCommand).mock.calls
+    .map((call) => call[0] as Record<string, any>)
+    .filter((command) => command && 'InvokeModuleOp' in command && command.InvokeModuleOp.method === method)
+    .map((command) => command.InvokeModuleOp as { module: string; method: string; payload: any });
+}
+
+/** 构造一条模块回执（`ModuleInvokeResult` 的线形状）。 */
+function writeResult(
+  method: string,
+  requestId: string,
+  data: Record<string, unknown> | null,
+  options: { ok?: boolean; error?: string } = {},
+): void {
+  consumeSessionWriteResult({
+    ModuleInvokeResult: {
+      module: MODULE_ID,
+      method,
+      ok: options.ok ?? true,
+      data: data === null ? null : { team_id: 'EchoCode', request_id: requestId, ...data },
+      error: options.error,
+    },
+  });
+}
+
 describe('WorkspacePanel 工作区会话', () => {
   beforeEach(() => {
     vi.mocked(sendCommand).mockClear();
+    // 生产里 `sendCommand` 返回「是否发出去了」；组件据此区分"未连接"与"已发出"
+    // （写通道靠它决定要不要挂 pending）。默认成功。
+    vi.mocked(sendCommand).mockReturnValue(true);
+    resetSessionWrites();
     state.activeRegion = null;
     seed([]);
   });
@@ -150,14 +187,97 @@ describe('WorkspacePanel 工作区会话', () => {
     await wrapper.find('.ws-textarea').setValue('/srv/core\n\n/srv/panel\n');
     const saveBtn = wrapper.findAll('button').find((b) => b.text() === '保存');
     await saveBtn!.trigger('click');
-    const calls = vi.mocked(sendCommand).mock.calls.map((c) => c[0]);
-    const save = calls.find(
-      (c) => typeof c === 'object' && 'SaveWorkspaceSession' in (c as object),
-    ) as { SaveWorkspaceSession: { team_id: string; session: WorkspaceSessionInfo } };
-    expect(save).toBeTruthy();
-    expect(save.SaveWorkspaceSession.team_id).toBe('EchoCode');
-    expect(save.SaveWorkspaceSession.session.name).toBe('EchoAgent 框架');
-    expect(save.SaveWorkspaceSession.session.directories).toEqual(['/srv/core', '/srv/panel']);
+    const ops = writeOps(SAVE_SESSION_METHOD);
+    expect(ops).toHaveLength(1);
+    expect(ops[0].payload.team_id).toBe('EchoCode');
+    expect(ops[0].payload.session.name).toBe('EchoAgent 框架');
+    expect(ops[0].payload.session.directories).toEqual(['/srv/core', '/srv/panel']);
+    // 每条写请求都必须带 request_id：回执靠它配对（没有它就只能等超时）。
+    expect(typeof ops[0].payload.request_id).toBe('string');
+    expect(ops[0].payload.request_id.length).toBeGreaterThan(8);
+    wrapper.unmount();
+  });
+
+  it('新建成功：回执到达即关表单，不再有"操作超时"（2026-12 核心 bug）', async () => {
+    // 背景：曾经新建会记成 `save:new`，靠「列表里有没有 id === 'new'」判成功；
+    // 而 Core 生成的 id 是 `slugify(name)` —— 条件永远不成立，于是工作区建成了、
+    // 卡片也出现了，8 秒后照样弹「操作超时，请检查连接后重试」。用户以为失败再点
+    // 一次，就多出 `xxx-2`。
+    const wrapper = mount(WorkspacePanel, { props: { teamId: 'EchoCode' } });
+    await nextTick();
+    await wrapper.findAll('button').find((b) => b.text() === '新建')!.trigger('click');
+    await nextTick();
+    await wrapper.find('.ws-input').setValue('EchoAgent 框架');
+    vi.mocked(sendCommand).mockClear();
+    await wrapper.findAll('button').find((b) => b.text() === '保存')!.trigger('click');
+
+    const op = writeOps(SAVE_SESSION_METHOD)[0];
+    expect(op).toBeTruthy();
+    const requestId = op.payload.request_id as string;
+    // 还没回执：表单保持打开（不能靠"猜"提前关掉）
+    expect(wrapper.find('.ws-form').exists()).toBe(true);
+
+    writeResult(SAVE_SESSION_METHOD, requestId, {
+      workspace_id: 'echoagent-框架',
+      result: 'created',
+      message: '已创建工作区「EchoAgent 框架」（echoagent-框架）',
+      workspace: { id: 'echoagent-框架', name: 'EchoAgent 框架', directories: [] },
+    });
+    await nextTick();
+
+    expect(wrapper.find('.ws-form').exists(), '回执成功应关闭表单').toBe(false);
+    expect(wrapper.find('.ws-error').exists(), '成功不该出现红色错误').toBe(false);
+    expect(wrapper.find('.ws-notice').text()).toContain('已创建工作区');
+    wrapper.unmount();
+  });
+
+  it('新建被拒（result: rejected）：显示模块原话且保留表单内容', async () => {
+    const wrapper = mount(WorkspacePanel, { props: { teamId: 'EchoCode' } });
+    await nextTick();
+    await wrapper.findAll('button').find((b) => b.text() === '新建')!.trigger('click');
+    await nextTick();
+    await wrapper.find('.ws-input').setValue('框架');
+    vi.mocked(sendCommand).mockClear();
+    await wrapper.findAll('button').find((b) => b.text() === '保存')!.trigger('click');
+    const requestId = writeOps(SAVE_SESSION_METHOD)[0].payload.request_id as string;
+
+    // 业务拒绝（`ok:true` + `result:"rejected"`）：面板按失败展示模块原话。
+    writeResult(SAVE_SESSION_METHOD, requestId, {
+      workspace_id: null,
+      result: 'rejected',
+      message: '工作区目录最多 8 个',
+      workspace: null,
+    });
+    await nextTick();
+
+    expect(wrapper.find('.ws-error').text()).toContain('工作区目录最多 8 个');
+    expect(wrapper.find('.ws-form').exists(), '失败不能关表单（内容要留着改）').toBe(true);
+    expect((wrapper.find('.ws-input').element as HTMLInputElement).value).toBe('框架');
+    wrapper.unmount();
+  });
+
+  it('编辑：无关广播不再被当成"保存成功"（2026-12 核心 bug）', async () => {
+    // 背景：编辑的完成判定曾是「列表里有没有这个 id」——编辑目标本来就在列表里，
+    // 于是别的窗口改别的工作区、点刷新、重连重拉，任何一次广播都会把表单关掉。
+    seed([{ id: 'core', name: '框架', directories: ['/srv/core'] }]);
+    const wrapper = mount(WorkspacePanel, { props: { teamId: 'EchoCode' } });
+    await nextTick();
+    await wrapper.findAll('button').find((b) => b.text() === '编辑')!.trigger('click');
+    await nextTick();
+    await wrapper.find('.ws-input').setValue('框架 改');
+    vi.mocked(sendCommand).mockClear();
+    await wrapper.findAll('button').find((b) => b.text() === '保存')!.trigger('click');
+    expect(writeOps(SAVE_SESSION_METHOD)).toHaveLength(1);
+
+    // 无关广播：列表里多了一个别的工作区（本窗口的写还没回来）。
+    seed([
+      { id: 'core', name: '框架', directories: ['/srv/core'] },
+      { id: 'other', name: '别的工作区', directories: ['/srv/other'] },
+    ]);
+    await nextTick();
+
+    expect(wrapper.find('.ws-form').exists(), '表单必须还开着').toBe(true);
+    expect((wrapper.find('.ws-input').element as HTMLInputElement).value).toBe('框架 改');
     wrapper.unmount();
   });
 
@@ -190,6 +310,8 @@ describe('WorkspacePanel 工作区会话', () => {
 describe('WorkspacePanel JSON 导入 / 编辑（2026-11）', () => {
   beforeEach(() => {
     vi.mocked(sendCommand).mockClear();
+    vi.mocked(sendCommand).mockReturnValue(true);
+    resetSessionWrites();
     state.activeRegion = null;
     seed([]);
   });
@@ -221,12 +343,9 @@ describe('WorkspacePanel JSON 导入 / 编辑（2026-11）', () => {
     expect(saveBtn!.attributes('disabled')).toBeUndefined();
     await saveBtn!.trigger('click');
 
-    const calls = vi.mocked(sendCommand).mock.calls.map((c) => c[0]);
-    const saves = calls.filter(
-      (c) => typeof c === 'object' && 'SaveWorkspaceSession' in (c as object),
-    ) as Array<{ SaveWorkspaceSession: { team_id: string; session: WorkspaceSessionInfo } }>;
-    expect(saves).toHaveLength(1);
-    const { session } = saves[0].SaveWorkspaceSession;
+    const ops = writeOps(SAVE_SESSION_METHOD);
+    expect(ops).toHaveLength(1);
+    const { session } = ops[0].payload as { session: WorkspaceSessionInfo };
     expect(session.name).toBe('框架');
     expect(session.directories).toEqual(['/srv/core', { path: '/srv/remote', node: 'gpu-box' }]);
     expect(session.conversations?.map((c) => c.id)).toEqual(['main', 'review']);
@@ -247,12 +366,26 @@ describe('WorkspacePanel JSON 导入 / 编辑（2026-11）', () => {
     ]));
     await wrapper.findAll('button').find((b) => b.text() === '保存')!.trigger('click');
 
-    const saves = vi.mocked(sendCommand).mock.calls
-      .map((c) => c[0])
-      .filter((c) => typeof c === 'object' && 'SaveWorkspaceSession' in (c as object)) as Array<{
-        SaveWorkspaceSession: { session: WorkspaceSessionInfo };
-      }>;
-    expect(saves.map((s) => s.SaveWorkspaceSession.session.id)).toEqual(['core', 'panel']);
+    const ops = writeOps(SAVE_SESSION_METHOD);
+    expect(ops.map((op) => op.payload.session.id)).toEqual(['core', 'panel']);
+    // 逐条独立请求 → 逐条独立 request_id
+    expect(new Set(ops.map((op) => op.payload.request_id)).size).toBe(2);
+    // 回执全部到齐才算完成：先回一条，表单必须还开着。
+    writeResult(SAVE_SESSION_METHOD, ops[0].payload.request_id, {
+      workspace_id: 'core',
+      result: 'created',
+      message: '已创建工作区「框架」（core）',
+      workspace: { id: 'core', name: '框架', directories: ['/srv/core'] },
+    });
+    await nextTick();
+    expect(wrapper.find('.ws-form').exists(), '还有请求在飞时不能收尾').toBe(true);
+    writeResult(SAVE_SESSION_METHOD, ops[1].payload.request_id, {
+      workspace_id: 'panel',
+      result: 'created',
+      message: '已创建工作区「面板」（panel）',
+      workspace: { id: 'panel', name: '面板', directories: ['/srv/panel'] },
+    });
+    await nextTick();
     // 批量导入后表单关闭、并留下中性提示（不是红色错误）
     expect(wrapper.find('.ws-form').exists()).toBe(false);
     expect(wrapper.find('.ws-notice').text()).toContain('2 个工作区');
@@ -283,11 +416,7 @@ describe('WorkspacePanel JSON 导入 / 编辑（2026-11）', () => {
       directories: ['/srv/core'],
     }));
     await wrapper.findAll('button').find((b) => b.text() === '保存')!.trigger('click');
-    expect(
-      vi.mocked(sendCommand).mock.calls.some(
-        (c) => typeof c[0] === 'object' && 'SaveWorkspaceSession' in (c[0] as object),
-      ),
-    ).toBe(false);
+    expect(writeOps(SAVE_SESSION_METHOD), '被拒绝的 JSON 不该发写请求').toHaveLength(0);
     expect(wrapper.find('.ws-error').text()).toContain('不能修改工作区 id');
 
     // 只改描述 → 生效，且 id 保持原值
@@ -297,13 +426,10 @@ describe('WorkspacePanel JSON 导入 / 编辑（2026-11）', () => {
       directories: ['/srv/core'],
     }));
     await wrapper.findAll('button').find((b) => b.text() === '保存')!.trigger('click');
-    const save = vi.mocked(sendCommand).mock.calls
-      .map((c) => c[0])
-      .find((c) => typeof c === 'object' && 'SaveWorkspaceSession' in (c as object)) as {
-        SaveWorkspaceSession: { session: WorkspaceSessionInfo };
-      };
-    expect(save.SaveWorkspaceSession.session.id).toBe('core');
-    expect(save.SaveWorkspaceSession.session.description).toBe('新描述');
+    const ops = writeOps(SAVE_SESSION_METHOD);
+    expect(ops).toHaveLength(1);
+    expect(ops[0].payload.session.id).toBe('core');
+    expect(ops[0].payload.session.description).toBe('新描述');
     wrapper.unmount();
   });
 });

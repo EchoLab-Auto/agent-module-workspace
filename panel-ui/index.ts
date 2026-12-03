@@ -35,6 +35,10 @@ import {
   consumeConversationDeleteResult,
   resetConversationDeletes,
 } from './workspace-conversation-delete';
+import {
+  consumeSessionWriteResult,
+  resetSessionWrites,
+} from './workspace-writes';
 import { consumeGitGraphResult } from './git-graph-client';
 
 function available(teamId: string | null): boolean {
@@ -99,8 +103,9 @@ function setup(context: PanelAppContext): void {
       if (!state.connected) {
         fetchKey = '';
         wasConnected = false;
-        // 断连 = 新基线：未完成的删除请求全部作废，避免旧计时器改新状态。
+        // 断连 = 新基线：未完成的写请求全部作废，避免旧计时器改新状态。
         resetConversationDeletes();
+        resetSessionWrites();
         return;
       }
       if (!wasConnected) {
@@ -135,6 +140,8 @@ registerPanelExtension(definePanelExtension({
       // 里被逐帧丢弃一遍。
       if (consumeGitGraphResult(event)) return false;
       if (consumeConversationDeleteResult(event)) return false;
+      // 会话增删的带回执写通道（2026-12）：同样按 request_id 配对。
+      if (consumeSessionWriteResult(event)) return false;
       // 工作区自己的三帧（会话列表 / git 状态 / 目录浏览）由本扩展归约，
       // 不进壳的通用 reducer——壳里没有工作区的字段。
       if (consumeEvent(event)) return false;

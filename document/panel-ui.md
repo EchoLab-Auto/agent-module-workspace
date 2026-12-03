@@ -131,6 +131,15 @@ Git 卡的计数是**各目录变更文件数之和**（`railCards` 里聚合，
 
 会话级 API 覆盖的入口也在这里：`canConfigureSessionApi` 只对工作区通道返回 true。
 
+**写操作一律回执制**（2026-12，`workspace-writes.ts`）：新建 / 编辑 / 删除工作区、以及对话新建改名，都把请求经通用调用通道发给 `workspace.saveSession` / `workspace.deleteSession`，按 `request_id` 配对回执（`success` / `rejected` / 超时），**表单何时关闭由回执决定**。
+
+此前这些动作直接发宿主命令 `SaveWorkspaceSession` / `DeleteWorkspaceSession`（回 `Value::Null`），只能靠列表广播猜成败，两处猜法都是错的：
+
+- 新建记成 `save:new` 再找列表里 `id === 'new'` 的条目——Core 生成的 id 是 `slugify(name)`，条件永远不成立，于是工作区建成了、卡片也出现了，8 秒后照样弹「操作超时」，用户再点一次就多出 `xxx-2`；
+- 编辑的完成判定是「列表里有没有这个 id」——编辑目标本来就在列表里，于是别的窗口改别的工作区、点刷新、重连重拉，任何一次无关广播都会被当成保存成功。
+
+写通道的收敛窗口是 7s（比组件的 8s 动作超时早 1s），好先给出模块语义的文案（「未收到可匹配回执」）而不是笼统的「请检查连接后重试」；断连即 `resetSessionWrites()` 作废旧计时器。删除的 `beginAction` 在确认框**之后**——放在之前会让用户在框上犹豫 8 秒就触发超时、且单飞保护被清掉。
+
 ## 状态与事件流
 
 `workspace-store.ts` 持有投影（`workspace` 是**普通对象**，不是响应式；组件依赖 `workspaceRevision` 版本号驱动重算）：
