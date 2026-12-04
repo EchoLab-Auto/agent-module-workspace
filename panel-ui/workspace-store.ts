@@ -153,12 +153,25 @@ export function gitDirRevision(
 export function applyGit(payload: {
   session_id: string;
   team_id?: string | null;
+  /**
+   * 本次是否是**全量快照**（Core 不带过滤采集时给 true）。
+   *
+   * `undefined` = 老 Core 没这个字段 → 按"部分"处理（合并，保守不丢行）。
+   * 真值是 Core 的 `commands::git_status`——面板分不清"整卡刷新"与"只刷一个
+   * 目录"，那只有 Core 知道。
+   */
+  full?: boolean;
   directories: WorkspaceGitInfo[];
 }, core: string | null): void {
   const key = gitSessionKey(core, payload.team_id, payload.session_id);
   // Map 保留插入顺序：已在快照里的目录保持原位（`set` 覆盖值不改位置），
   // 新目录追加——一次整卡刷新（快照为空）时顺序就等于 Core 的回传顺序。
-  const merged = new Map((workspace.gitBySession[key] ?? []).map((dir) => [dir.directory, dir]));
+  //
+  // 全量快照从**空表**起：Core 说"这些就是全部目录"，那么不在里面的条目
+  // （= 用户已从工作区删掉）必须消失。此前一律合并，于是删掉的目录永远留着
+  // ——卡片上那个仓库的行不消失，点它还报"目录不存在"（2026-12 用户报障）。
+  const base = payload.full === true ? [] : (workspace.gitBySession[key] ?? []);
+  const merged = new Map(base.map((dir) => [dir.directory, dir]));
   for (const dir of payload.directories ?? []) {
     merged.set(dir.directory, dir);
     const revKey = gitDirRevKey(key, dir.directory);
@@ -217,7 +230,12 @@ export function consumeEvent(event: unknown): boolean {
     return true;
   }
   const git = frame.WorkspaceGitStatus as
-    | { session_id: string; team_id?: string | null; directories: WorkspaceGitInfo[] }
+    | {
+        session_id: string;
+        team_id?: string | null;
+        full?: boolean;
+        directories: WorkspaceGitInfo[];
+      }
     | undefined;
   if (git) {
     applyGit(git, coreOf(git));

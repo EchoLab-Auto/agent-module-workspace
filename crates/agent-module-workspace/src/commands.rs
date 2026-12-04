@@ -726,10 +726,20 @@ async fn git_status(
         }
     }
     let directories: Vec<WorkspaceGitInfo> = results.into_iter().flatten().collect();
+    // `full` 告诉面板这次是**全量快照**还是"只刷了这几个目录"。
+    //
+    // 没有它时面板只能靠"按目录合并"来兜（否则单目录刷新会让其余行消失，
+    // 见面板 `applyGit`），而合并的代价是**从不删条目**：用户从工作区里删掉
+    // 一个目录后，那个仓库的行会永远留在卡上（2026-12 用户报障）。
+    //
+    // 全量的判据就是"没给过滤"——`only` 为 None 时采的是会话的全部目录，
+    // 回包即真相；给了过滤时只是这几个目录的刷新，其余条目面板必须保留。
+    let full = only.is_none();
     state.emit_backend(json!({
         "WorkspaceGitStatus": {
             "team_id": team_id,
             "session_id": workspace_id,
+            "full": full,
             "directories": directories,
         }
     }));
@@ -847,6 +857,9 @@ pub async fn fetch_git(
         "WorkspaceGitStatus": {
             "team_id": team_id,
             "session_id": workspace_id,
+            // **不是全量**：跨机目录整条不发（见上），所以这份快照一定是残缺的。
+            // 面板若按全量替换，那些目录的行会消失——只在 fetch 之后消失尤其费解。
+            "full": false,
             "directories": directories,
         }
     }));
@@ -1628,6 +1641,42 @@ mod tests {
             .find_map(|value| value.get("WorkspaceGitStatus").cloned())
             .expect("应有 WorkspaceGitStatus 事件");
         assert_eq!(status["directories"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            status["full"], false,
+            "带过滤 = 只是这几个目录的刷新，面板必须保留其余条目"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 不带过滤 = **全量快照**（`full: true`）。
+    ///
+    /// 面板据此整份替换本地快照——否则"从工作区删掉一个目录"之后，那个仓库
+    /// 的行会永远留在 git 卡上（合并语义从不删条目，2026-12 用户报障）。
+    #[tokio::test]
+    async fn git_status_without_filter_is_a_full_snapshot() {
+        let dir = std::env::temp_dir().join(format!("echo-ws-cmd-gitfull-{}", std::process::id()));
+        let (state, seen) =
+            state_with_remote_dir(&dir, json!(["node://gpu-box/srv/a", "node://gpu-box/srv/b"])).await;
+        let fake = Arc::new(FakeQuery::new(Ok(json!({"git": {"directory": "/srv/a", "is_repo": true}}))));
+        state.set_remote_query(Some(fake.clone()));
+
+        handle(
+            &state,
+            "RequestWorkspaceGitStatus",
+            json!({"team_id": "t", "session_id": "s"}),
+        )
+        .await
+        .expect("claimed")
+        .expect("ok");
+
+        assert_eq!(fake.calls.lock().unwrap().len(), 2, "不带过滤要采全部目录");
+        let status = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|value| value.get("WorkspaceGitStatus").cloned())
+            .expect("应有 WorkspaceGitStatus 事件");
+        assert_eq!(status["full"], true, "不带过滤 = 全量快照");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

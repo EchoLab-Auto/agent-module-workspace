@@ -48,13 +48,20 @@ function ws(over: Partial<WorkspaceSessionInfo> = {}): WorkspaceSessionInfo {
 /** 走真实回包链路：dispatch → 壳 reduce → 扩展 acceptEvent → `applyGit`。 */
 function frame(
   dirs: WorkspaceGitInfo[],
-  over: { sessionId?: string; teamId?: string | null; core?: string | null } = {},
+  over: {
+    sessionId?: string;
+    teamId?: string | null;
+    core?: string | null;
+    /** Core 的「这份是全量快照」标记；不给 = 老 Core（按部分处理）。 */
+    full?: boolean;
+  } = {},
 ): void {
   dispatch(
     {
       WorkspaceGitStatus: {
         team_id: over.teamId ?? null,
         session_id: over.sessionId ?? 'core',
+        ...(over.full === undefined ? {} : { full: over.full }),
         directories: dirs,
       },
     } as never,
@@ -230,6 +237,44 @@ describe('git 卡逻辑缺陷回归（2026-11 审计）', () => {
     frame([info({ directory: '/srv/a', modified: 3 })]);
     await nextTick();
     expect(busy()[0]).toBe(false);
+    wrapper.unmount();
+  });
+  /**
+   * B9（2026-12 用户报障）：从工作区里**删掉一个目录**后，git 卡上那个仓库的行
+   * 仍在，点它还会报"目录不存在"。
+   *
+   * 根因在 `applyGit` 的合并语义：它为"只刷新一个目录"（B1）而**从不删条目**，
+   * 于是整卡刷新也删不掉已删除的目录。现在由 Core 的 `full` 区分两种快照：
+   * 全量（不带过滤采集）整份替换，部分（单目录刷新 / fetch 后）合并。
+   */
+  it('B9 全量快照整份替换：会话里删掉的目录不再残留', async () => {
+    const session = ws({ id: 'core', directories: ['/srv/a', '/srv/b'] });
+    frame([info({ directory: '/srv/a' }), info({ directory: '/srv/b' })], { full: true });
+    const wrapper = mount(WorkspaceGitCard, { props: { teamId: 't', session } });
+    await nextTick();
+    expect(wrapper.findAll('.wgc-row').length).toBe(2);
+
+    // 保存编辑后的工作区（只剩 /srv/a），Core 回整卡快照也只剩 /srv/a。
+    await wrapper.setProps({ session: ws({ id: 'core', directories: ['/srv/a'] }) });
+    await nextTick();
+    frame([info({ directory: '/srv/a' })], { full: true });
+    await nextTick();
+
+    expect(wrapper.findAll('.wgc-row').length, '删掉的目录不该再显示').toBe(1);
+    wrapper.unmount();
+  });
+
+  it('B9 部分快照仍然合并：单目录刷新不删别的行（守住 B1）', async () => {
+    const session = ws({ id: 'core', directories: ['/srv/a', '/srv/b'] });
+    frame([info({ directory: '/srv/a' }), info({ directory: '/srv/b' })], { full: true });
+    const wrapper = mount(WorkspaceGitCard, { props: { teamId: 't', session } });
+    await nextTick();
+
+    // 只刷新 /srv/b（Core 回 full=false）：/srv/a 的行必须还在
+    frame([info({ directory: '/srv/b', branch: 'dev' })], { full: false });
+    await nextTick();
+    expect(wrapper.findAll('.wgc-row').length, '其余目录的行不该消失').toBe(2);
+    expect(wrapper.text()).toContain('dev');
     wrapper.unmount();
   });
 });
