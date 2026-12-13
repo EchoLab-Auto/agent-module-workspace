@@ -72,8 +72,8 @@ dependencies = [
 
 [[package]]
 name = "echo-context"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "dashmap",
  "thiserror",
@@ -82,8 +82,8 @@ dependencies = [
 
 [[package]]
 name = "echo-defs"
-version = "0.3.1"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentCore?rev=c59b4aee819a70768903d4914fe679f9999f0f54#c59b4aee819a70768903d4914fe679f9999f0f54"
+version = "0.3.8"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentCore?rev=ebf692e2#ebf692e2a49138a67d7b3be2db446fdf8066a62c"
 dependencies = [
  "async-trait",
  "base64",
@@ -98,8 +98,8 @@ dependencies = [
 
 [[package]]
 name = "echo-module"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "echo-context",
  "echo-module-api",
@@ -112,8 +112,8 @@ dependencies = [
 
 [[package]]
 name = "echo-module-api"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "serde",
  "serde_json",
