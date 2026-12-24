@@ -89,9 +89,35 @@ function fetchCalls() {
     );
 }
 
+/** 本次测试里发出的推送请求（`InvokeModuleOp` → `workspace.gitPush`）。 */
+function pushCalls() {
+  return vi
+    .mocked(sendCommand)
+    .mock.calls.map((c) => c[0])
+    .filter(
+      (c): c is {
+        InvokeModuleOp: {
+          module: string;
+          method: string;
+          payload: {
+            team_id?: string | null;
+            session_id?: string;
+            directories?: string[];
+            request_id?: string;
+          };
+        };
+      } =>
+        typeof c === 'object' &&
+        c !== null &&
+        'InvokeModuleOp' in c &&
+        c.InvokeModuleOp.method === 'workspace.gitPush',
+    );
+}
+
 describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
   beforeEach(() => {
     vi.mocked(sendCommand).mockClear();
+    vi.mocked(sendCommand).mockReturnValue(true);
     state.connected = true;
     state.activeRegion = null;
     resetCaches();
@@ -99,7 +125,6 @@ describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
     state.federations = {};
     state.federation = null;
   });
-
   it('挂载即拉取：命令带 team_id 与 session_id', async () => {
     const wrapper = mount(WorkspaceGitCard, {
       props: { teamId: 'EchoCode', session: workspace() },
@@ -817,13 +842,14 @@ describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
       wrapper.unmount();
     });
 
-    it('按钮在刷新钮左边（同一行、顺序固定）', async () => {
+    it('按钮顺序固定：获取全部 → 推送全部 → 刷新', async () => {
       const wrapper = mountWith([info({ branch: 'main', upstream: 'origin/main' })]);
       await nextTick();
       const actions = wrapper.find('.wgc-head__actions').element;
       const buttons = [...actions.querySelectorAll('button')];
       expect(buttons[0].className).toContain('wgc-head__fetch-all');
-      expect(buttons[1].className).toContain('wgc-head__refresh');
+      expect(buttons[1].className).toContain('wgc-head__push-all');
+      expect(buttons[2].className).toContain('wgc-head__refresh');
       wrapper.unmount();
     });
 
@@ -892,6 +918,145 @@ describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
       expect(wrapper.find('.wgc-head__fetch-all').attributes('aria-busy')).toBeUndefined();
       wrapper.unmount();
       vi.useRealTimers();
+    });
+  });
+  /**
+   * 「推送」（2026-12）：把领先的本地提交推到上游。
+   *
+   * 走模块私有写方法 `workspace.gitPush`（`InvokeModuleOp`）——不新增宿主
+   * 协议变体。完成判据与 fetch 同构：模块推完回一条 `WorkspaceGitStatus`，
+   * 卡片按 `gitDirRevision` 收掉转圈。
+   */
+  describe('推送（git push）', () => {
+    it('点行内「推送」发 workspace.gitPush，带本目录与 request_id', async () => {
+      const wrapper = mountWith([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main', ahead: 2 }),
+      ]);
+      await nextTick();
+      await wrapper.find('.wgc-push').trigger('click');
+      const calls = pushCalls();
+      expect(calls.length).toBe(1);
+      expect(calls[0].InvokeModuleOp.module).toBe('echo-agent.workspace');
+      expect(calls[0].InvokeModuleOp.payload.team_id).toBe('EchoCode');
+      expect(calls[0].InvokeModuleOp.payload.session_id).toBe('core');
+      expect(calls[0].InvokeModuleOp.payload.directories).toEqual(['/srv/a']);
+      expect(typeof calls[0].InvokeModuleOp.payload.request_id).toBe('string');
+      // 只发推送：不额外发 fetch / 刷新。
+      expect(fetchCalls().length).toBe(0);
+      wrapper.unmount();
+    });
+
+    it('推送期间只有本目录的 push 按钮转圈，快照回来即收掉', async () => {
+      const wrapper = mountWith([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main', ahead: 2 }),
+      ]);
+      await nextTick();
+      await wrapper.find('.wgc-push').trigger('click');
+      expect(wrapper.find('.wgc-push').attributes('aria-label')).toBe('正在推送到远端');
+      expect(wrapper.find('.wgc-push').attributes('aria-disabled')).toBe('true');
+      expect(wrapper.find('.wgc-push__spin').exists()).toBe(true);
+      // 同目录的刷新 / 获取远端不受影响
+      expect(wrapper.find('.wgc-fetch').attributes('aria-label')).toBe('获取远端（git fetch）');
+      expect(wrapper.find('.wgc-refresh').attributes('aria-label')).toBe('只刷新这个目录的 git 状态');
+
+      seed([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main', ahead: 0 }),
+      ]);
+      await nextTick();
+      expect(wrapper.find('.wgc-push__spin').exists()).toBe(false);
+      expect(wrapper.find('.wgc-push').attributes('aria-label')).toBe('没有待推送的提交');
+      wrapper.unmount();
+    });
+
+    it('没有领先 / 没有上游时按钮禁用，点击不发请求', async () => {
+      const noAhead = mountWith([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main', ahead: 0 }),
+      ]);
+      await nextTick();
+      const button = noAhead.find('.wgc-push');
+      expect(button.exists()).toBe(true);
+      expect(button.attributes('aria-disabled')).toBe('true');
+      expect(button.attributes('title')).toContain('没有待推送的提交');
+      await button.trigger('click');
+      expect(pushCalls().length).toBe(0);
+      noAhead.unmount();
+
+      const noUpstream = mountWith([
+        info({ directory: '/srv/a', branch: 'main', ahead: 2 }),
+      ]);
+      await nextTick();
+      expect(noUpstream.find('.wgc-push').attributes('aria-disabled')).toBe('true');
+      expect(noUpstream.find('.wgc-push').attributes('title')).toContain('没有上游分支');
+      noUpstream.unmount();
+    });
+
+    it('跨机目录不显示推送按钮', async () => {
+      const wrapper = mountWith([
+        info({
+          directory: 'node://peer/srv/a',
+          branch: 'main',
+          upstream: 'origin/main',
+          ahead: 2,
+        }),
+      ]);
+      await nextTick();
+      expect(wrapper.find('.wgc-push').exists()).toBe(false);
+      expect(wrapper.find('.wgc-fetch').exists()).toBe(false);
+      wrapper.unmount();
+    });
+
+    it('卡头「推送全部」只带领先上游的本机仓库', async () => {
+      const wrapper = mountWith([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main', ahead: 2 }),
+        info({ directory: '/srv/b', branch: 'main', upstream: 'origin/main', ahead: 0 }),
+        info({ directory: '/srv/c', branch: 'main', ahead: 1 }),
+        info({
+          directory: 'node://peer/srv/d',
+          branch: 'main',
+          upstream: 'origin/main',
+          ahead: 3,
+        }),
+      ]);
+      await nextTick();
+      const button = wrapper.find('.wgc-head__push-all');
+      expect(button.attributes('disabled')).toBeUndefined();
+      expect(button.attributes('title')).toContain('1 个领先上游');
+      await button.trigger('click');
+      const calls = pushCalls();
+      expect(calls.length).toBe(1);
+      expect(calls[0].InvokeModuleOp.payload.directories).toEqual(['/srv/a']);
+      expect(calls[0].InvokeModuleOp.payload.request_id).toBeTruthy();
+      wrapper.unmount();
+    });
+
+    it('没有待推送时卡头按钮禁用；快照回来收掉整卡转圈', async () => {
+      const empty = mountWith([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main', ahead: 0 }),
+      ]);
+      await nextTick();
+      expect(empty.find('.wgc-head__push-all').attributes('disabled')).toBeDefined();
+      expect(empty.find('.wgc-head__push-all').attributes('title')).toContain(
+        '没有待推送的提交',
+      );
+      empty.unmount();
+
+      const wrapper = mountWith([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main', ahead: 2 }),
+      ]);
+      await nextTick();
+      await wrapper.find('.wgc-head__push-all').trigger('click');
+      await nextTick();
+      expect(wrapper.find('.wgc-head__push-all').attributes('aria-label')).toBe(
+        '正在推送全部仓库',
+      );
+      seed([
+        info({ directory: '/srv/a', branch: 'main', upstream: 'origin/main', ahead: 0 }),
+      ]);
+      await nextTick();
+      expect(wrapper.find('.wgc-head__push-all').attributes('aria-label')).toBe(
+        '推送全部（git push）',
+      );
+      wrapper.unmount();
     });
   });
 

@@ -9,7 +9,7 @@ y: 560
 
 # 命令域与工具
 
-> **定位**：模块对外暴露的三层入口——面板线协议命令 8 条、宿主内部命令 2 条、模块私有方法 5 条，以及模型侧的 `workspace` 工具。覆盖每条命令的载荷契约、回执形态与错误口径。数据如何落盘见[数据与持久化](./storage.md)，跨机路径见[跨机目录](./remote.md)。读者：改面板交互、加命令、或排查「命令成功但界面没变」的人。
+> **定位**：模块对外暴露的三层入口——面板线协议命令 8 条、宿主内部命令 2 条、模块私有方法 6 条，以及模型侧的 `workspace` 工具。覆盖每条命令的载荷契约、回执形态与错误口径。数据如何落盘见[数据与持久化](./storage.md)，跨机路径见[跨机目录](./remote.md)。读者：改面板交互、加命令、或排查「命令成功但界面没变」的人。
 
 ## 面板命令域
 
@@ -41,13 +41,14 @@ y: 560
 
 ## 模块私有方法
 
-五条**模块自己的词汇**，面板经通用调用通道 `InvokeModuleOp { module, method, payload }` 点名调用，结果作为 `ModuleInvokeResult.data` 返回——宿主只搬运，不认识 `workspaces` / `conversations` 这些字段，也不需要在协议里加变体。
+六条**模块自己的词汇**，面板经通用调用通道 `InvokeModuleOp { module, method, payload }` 点名调用，结果作为 `ModuleInvokeResult.data` 返回——宿主只搬运，不认识 `workspaces` / `conversations` 这些字段，也不需要在协议里加变体。
 
 | 方法 | 类型 | 语义 |
 |---|---|---|
 | `workspace.overview` | 只读 | 工作区数 / 对话数 / 目录数 / 远程目录数 + `active` |
 | `workspace.deleteConversation` | 写 | 删除一条对话**入口**，聊天历史保留 |
 | `workspace.gitGraph` | 只读 | 某目录的提交图（一条 `git log` 的拓扑数据，泳道归面板） |
+| `workspace.gitPush` | 写 | 对选定本机目录执行 `git push`（不带 `--force`），随后重采并回 `WorkspaceGitStatus`；失败原因写在该目录的 `error` 里 |
 | `workspace.saveSession` | 写 | 新建 / 更新工作区会话，回执带**落盘后**的会话（含 Core 生成的 id） |
 | `workspace.deleteSession` | 写 | 删除工作区会话（幂等） |
 

@@ -48,10 +48,11 @@ use crate::ModuleState;
 ///
 /// 前 8 条是**面板线协议命令**；接着 2 条是**宿主内部命令**（面板不发它们）：
 /// 宿主原本直接调 store 的两个动作（会话级 API 覆盖的持久化、供应商改名传播）
-/// 现在跨了仓库边界，只能经命令通道回来。最后 5 条是**模块私有方法**
-/// （[`OVERVIEW`] / [`DELETE_CONVERSATION`] / [`GIT_GRAPH`] / [`SAVE_SESSION_OP`] /
-/// [`DELETE_SESSION_OP`]）：面板经通用调用通道点名调用，宿主协议不新增变体。
-pub const COMMANDS: [&str; 15] = [
+/// 现在跨了仓库边界，只能经命令通道回来。最后 6 条是**模块私有方法**
+/// （[`OVERVIEW`] / [`DELETE_CONVERSATION`] / [`GIT_GRAPH`] / [`GIT_PUSH`] /
+/// [`SAVE_SESSION_OP`] / [`DELETE_SESSION_OP`]）：面板经通用调用通道点名调用，
+/// 宿主协议不新增变体。
+pub const COMMANDS: [&str; 16] = [
     REQUEST_SESSIONS,
     SAVE_SESSION,
     DELETE_SESSION,
@@ -67,6 +68,7 @@ pub const COMMANDS: [&str; 15] = [
     OVERVIEW,
     DELETE_CONVERSATION,
     GIT_GRAPH,
+    GIT_PUSH,
     SAVE_SESSION_OP,
     DELETE_SESSION_OP,
 ];
@@ -168,10 +170,23 @@ pub const DELETE_SESSION_OP: &str = "workspace.deleteSession";
 /// 塞进返回的 JSON 里——面板按它配对，不靠"方法名唯一"这种一并发就崩的假设。
 pub const GIT_GRAPH: &str = "workspace.gitGraph";
 
+/// **模块私有写方法**：对选定工作区目录执行 `git push`（面板 git 状态卡的
+/// 「推送」按钮，2026-12）。
+///
+/// ## 为什么也走 `InvokeModuleOp`
+///
+/// 与 [`GIT_GRAPH`] 同一条通用调用通道：推送是**只给面板用**的能力，模型
+/// 不需要也不能触发它（`InvokeModuleOp` 在宿主侧是 Frontend-only 的，见
+/// `command_clearance`），不必为它在 Core 线协议里新增 `BackendCommand`。
+/// 目录级结果仍复用 `WorkspaceGitStatus` 事件回推（与 `FetchWorkspaceGit`
+/// 同一套：失败原因写进该目录的 `error`，成功后 `ahead` 归零）。
+pub const GIT_PUSH: &str = "workspace.gitPush";
+
 /// `workspace` 工具的调用入口名（宿主把工具调用转发到这里）。
 ///
 /// 为什么单独一个名字：工具不是线协议命令（面板不会发它），但**调用通道**
 /// 与命令域相同（`ModuleHost` 的命令分发），所以复用一个显式命名，避免与
+/// 7 条真命令混淆。
 /// 7 条真命令混淆。
 pub const TOOL_CALL: &str = "WorkspaceToolCall";
 
@@ -216,8 +231,8 @@ pub async fn handle(
         other if other == DELETE_CONVERSATION => delete_conversation_entry(state, &payload),
         // 模块私有读方法：提交图（跑一条 `git log`，纯读）。
         other if other == GIT_GRAPH => git_graph(state, &payload).await,
-        // 模块私有写方法：会话增删的**带回执**版本（见模块文档「写操作为什么
-        // 有两条路」）。它们与上面两条宿主命令走同一个 store 动作。
+        // 模块私有写方法：推送当前分支到上游（连远端、改远端跟踪引用）。
+        other if other == GIT_PUSH => git_push(state, team_id.as_deref(), &payload).await,
         other if other == SAVE_SESSION_OP => save_session_op(state, &payload),
         other if other == DELETE_SESSION_OP => delete_session_op(state, &payload),
         other => {
@@ -690,9 +705,12 @@ async fn git_status(
     // 字段 → 全部目录。不认得的路径直接忽略（不报错）：它要的是"少采几个"，
     // 而不是"必须是这些"——为一个笔误的路径让整卡不刷新不值得。
     let only: Option<Vec<String>> = payload.get("directories").and_then(|value| {
-        value
-            .as_array()
-            .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        value.as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
     });
     let directories = select_directories(&session.directories, only.as_deref());
     let mut results: Vec<Option<WorkspaceGitInfo>> = vec![None; directories.len()];
@@ -778,9 +796,12 @@ pub async fn fetch_git(
         return Err(message);
     };
     let only: Option<Vec<String>> = payload.get("directories").and_then(|value| {
-        value
-            .as_array()
-            .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        value.as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
     });
     let directories = select_directories(&session.directories, only.as_deref());
 
@@ -866,6 +887,126 @@ pub async fn fetch_git(
     Ok(Value::Null)
 }
 
+/// 让选定目录执行 `git push`，然后回一份**刷新后**的 git 状态。
+///
+/// 与 [`fetch_git`] 对称：同样按 `directories` 过滤（缺省 = 全部目录），同样
+/// 只在**本机**目录上跑（跨机目录跳过且不发快照——对端执行需要新的联邦查询
+/// 类型，这一版不支持），同样用一条 `WorkspaceGitStatus` 带回新状态，面板的
+/// `applyGit` 按目录合并后 `ahead` 会自然变化。
+///
+/// ## 推送语义
+///
+/// 不带参数的 `git push`：推当前分支到它自己的上游，尊重用户 git 配置里的
+/// `push.default`；**绝不**自动 `--force`。没有上游 / 远端拒绝（非快进）都由
+/// git 自己报错，原因收成一句写进该目录的 `error`（与 fetch 失败同一落点，
+/// 卡片上的警告角标与悬停提示会显示）。
+///
+/// ## 耗时与并发
+///
+/// 逐目录串行、每个目录共用 [`crate::git::GIT_PUSH_TIMEOUT`] 硬超时；整段
+/// 丢进 `spawn_blocking`，不占 tokio 工作线程。失败也照常重采一次状态——
+/// 用户至少能看到本地现状，成功时 `ahead` 归零。
+pub async fn git_push(
+    state: &ModuleState,
+    team_id: Option<&str>,
+    payload: &Value,
+) -> Result<Value, String> {
+    let store = store_or_err(state, team_id)?;
+    let workspace_id = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{GIT_PUSH} 缺少 session_id"))?
+        .to_string();
+    let Some(session) = store.get(&workspace_id) else {
+        let message = format!("工作区会话 {workspace_id} 不存在");
+        state.emit_error(team_id, message.clone());
+        return Err(message);
+    };
+    let only: Option<Vec<String>> = payload.get("directories").and_then(|value| {
+        value.as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+    });
+    let directories = select_directories(&session.directories, only.as_deref());
+    if directories.is_empty() {
+        let message = format!("{GIT_PUSH} 没有匹配的工作区目录");
+        state.emit_error(team_id, message.clone());
+        return Err(message);
+    }
+    let local: Vec<String> = directories
+        .iter()
+        .filter(|dir| dir.node().is_none())
+        .map(|dir| dir.path().to_string())
+        .collect();
+    if local.is_empty() {
+        let message = format!("{GIT_PUSH} 选中的都是跨机目录（这一版不支持推送）");
+        state.emit_error(team_id, message.clone());
+        return Err(message);
+    }
+
+    let mut failures: HashMap<String, String> = HashMap::new();
+    let pushed = tokio::task::spawn_blocking(move || {
+        local
+            .into_iter()
+            .map(|path| {
+                let outcome = crate::git::push_dir(&path);
+                (path, outcome)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| format!("git push 执行失败: {e}"))?;
+    for (path, outcome) in pushed {
+        if !outcome.is_empty() {
+            failures.insert(path, outcome);
+        }
+    }
+
+    // 无论推送成败都重采一次：成功时 ahead 归零 / 远端跟踪引用已更新，失败
+    // 时也能把 `.git` 的现状带回去（与 fetch_git 同一理由）。
+    let mut results: Vec<Option<WorkspaceGitInfo>> = vec![None; directories.len()];
+    let collector: Vec<String> = directories
+        .iter()
+        .filter(|dir| dir.node().is_none())
+        .map(|dir| dir.path().to_string())
+        .collect();
+    let collected = tokio::task::spawn_blocking(move || {
+        collector
+            .iter()
+            .map(|path| crate::git::collect_dir_git(path))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| format!("git 采集失败: {e}"))?;
+    let mut iter = collected.into_iter();
+    for (index, dir) in directories.iter().enumerate() {
+        if dir.node().is_none() {
+            results[index] = iter.next();
+        }
+    }
+    // 失败原因盖在采集结果上（采集成功也可能"没能推到远端"，那才是用户点
+    // 这个按钮要知道的事）。跨机目录整条不发，理由同 fetch_git。
+    for (index, dir) in directories.iter().enumerate() {
+        if let Some(reason) = failures.get(dir.path()) {
+            if let Some(Some(info)) = results.get_mut(index) {
+                info.error = Some(format!("git push 失败：{reason}"));
+            }
+        }
+    }
+    let directories: Vec<WorkspaceGitInfo> = results.into_iter().flatten().collect();
+    state.emit_backend(json!({
+        "WorkspaceGitStatus": {
+            "team_id": team_id,
+            "session_id": workspace_id,
+            "full": false,
+            "directories": directories,
+        }
+    }));
+    Ok(Value::Null)
+}
 /// 按可选过滤挑出这次要采的目录。
 ///
 /// `wanted` 为 `None` / 空 → 全部目录（老前端 / 手写帧）。给了过滤时：
@@ -1034,13 +1175,12 @@ async fn git_graph(state: &ModuleState, payload: &Value) -> Result<Value, String
     let path = entry.path().to_string();
     // `spawn_blocking`：`git log` 是同步子进程（最长 10s），不能在 async 任务
     // 里跑——那会占住一个 runtime 线程，同时点两三个目录就能把事件循环拖慢。
-    let graph = tokio::task::spawn_blocking(move || {
-        crate::git::collect_dir_graph(&path, limit, skip)
-    })
-    .await
-    .map_err(|error| format!("提交图采集失败: {error}"))?;
-    let mut out = serde_json::to_value(&graph)
-        .map_err(|error| format!("提交图序列化失败: {error}"))?;
+    let graph =
+        tokio::task::spawn_blocking(move || crate::git::collect_dir_graph(&path, limit, skip))
+            .await
+            .map_err(|error| format!("提交图采集失败: {error}"))?;
+    let mut out =
+        serde_json::to_value(&graph).map_err(|error| format!("提交图序列化失败: {error}"))?;
     if let Some(request_id) = request_id {
         out["request_id"] = json!(request_id);
     }
@@ -1616,9 +1756,14 @@ mod tests {
     #[tokio::test]
     async fn git_status_directory_filter_limits_collection() {
         let dir = std::env::temp_dir().join(format!("echo-ws-cmd-gitf-{}", std::process::id()));
-        let (state, seen) =
-            state_with_remote_dir(&dir, json!(["node://gpu-box/srv/a", "node://gpu-box/srv/b"])).await;
-        let fake = Arc::new(FakeQuery::new(Ok(json!({"git": {"directory": "/srv/a", "is_repo": true}}))));
+        let (state, seen) = state_with_remote_dir(
+            &dir,
+            json!(["node://gpu-box/srv/a", "node://gpu-box/srv/b"]),
+        )
+        .await;
+        let fake = Arc::new(FakeQuery::new(Ok(
+            json!({"git": {"directory": "/srv/a", "is_repo": true}}),
+        )));
         state.set_remote_query(Some(fake.clone()));
 
         handle(
@@ -1655,9 +1800,14 @@ mod tests {
     #[tokio::test]
     async fn git_status_without_filter_is_a_full_snapshot() {
         let dir = std::env::temp_dir().join(format!("echo-ws-cmd-gitfull-{}", std::process::id()));
-        let (state, seen) =
-            state_with_remote_dir(&dir, json!(["node://gpu-box/srv/a", "node://gpu-box/srv/b"])).await;
-        let fake = Arc::new(FakeQuery::new(Ok(json!({"git": {"directory": "/srv/a", "is_repo": true}}))));
+        let (state, seen) = state_with_remote_dir(
+            &dir,
+            json!(["node://gpu-box/srv/a", "node://gpu-box/srv/b"]),
+        )
+        .await;
+        let fake = Arc::new(FakeQuery::new(Ok(
+            json!({"git": {"directory": "/srv/a", "is_repo": true}}),
+        )));
         state.set_remote_query(Some(fake.clone()));
 
         handle(
@@ -1685,7 +1835,9 @@ mod tests {
     async fn git_status_unknown_filtered_directory_is_ignored() {
         let dir = std::env::temp_dir().join(format!("echo-ws-cmd-gitfu-{}", std::process::id()));
         let (state, seen) = state_with_remote_dir(&dir, json!(["node://gpu-box/srv/a"])).await;
-        let fake = Arc::new(FakeQuery::new(Ok(json!({"git": {"directory": "/srv/a", "is_repo": true}}))));
+        let fake = Arc::new(FakeQuery::new(Ok(
+            json!({"git": {"directory": "/srv/a", "is_repo": true}}),
+        )));
         state.set_remote_query(Some(fake.clone()));
 
         handle(
@@ -1697,7 +1849,10 @@ mod tests {
         .expect("claimed")
         .expect("ok");
 
-        assert!(fake.calls.lock().unwrap().is_empty(), "笔误路径不该触发采集");
+        assert!(
+            fake.calls.lock().unwrap().is_empty(),
+            "笔误路径不该触发采集"
+        );
         let status = seen
             .lock()
             .unwrap()
@@ -1780,7 +1935,10 @@ mod tests {
         assert_eq!(event["entries"][0]["name"], "Cargo.toml");
         // 路径回写成跨机写法：面板拿 entry.path 当下一层请求的 path，
         // 原样回对端本机路径会让「展开子目录」变成浏览本机同名路径。
-        assert_eq!(event["entries"][0]["path"], "node://gpu-box/srv/repo/Cargo.toml");
+        assert_eq!(
+            event["entries"][0]["path"],
+            "node://gpu-box/srv/repo/Cargo.toml"
+        );
         assert!(event["error"].is_null());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1868,6 +2026,7 @@ mod command_name_tests {
             OVERVIEW,
             DELETE_CONVERSATION,
             GIT_GRAPH,
+            GIT_PUSH,
             SAVE_SESSION_OP,
             DELETE_SESSION_OP,
         ];

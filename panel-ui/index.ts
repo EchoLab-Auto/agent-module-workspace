@@ -40,6 +40,7 @@ import {
   resetSessionWrites,
 } from './workspace-writes';
 import { consumeGitGraphResult } from './git-graph-client';
+import { consumeGitPushResult } from './git-push-client';
 
 function available(teamId: string | null): boolean {
   const team = teamId === null ? currentTeam(state) : state.teams.find((item) => item.id === teamId) ?? null;
@@ -139,6 +140,8 @@ registerPanelExtension(definePanelExtension({
       // 提交图排在最前：它只读、量大（120 条提交），不该在壳的通用 reducer
       // 里被逐帧丢弃一遍。
       if (consumeGitGraphResult(event)) return false;
+      // 推送的回执只按 module/method 认领（它与 fetch 共用状态快照，不配对）。
+      if (consumeGitPushResult(event)) return false;
       if (consumeConversationDeleteResult(event)) return false;
       // 会话增删的带回执写通道（2026-12）：同样按 request_id 配对。
       if (consumeSessionWriteResult(event)) return false;

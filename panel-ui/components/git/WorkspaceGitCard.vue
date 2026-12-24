@@ -43,6 +43,7 @@ import { gitDirRevision, gitSessionKey, workspace, workspaceRevision } from '../
 import { directoryToInput } from '../../workspace';
 import WorkspaceGitDir from './WorkspaceGitDir.vue';
 import { setGitGraphIntent } from '../../git-graph-intent';
+import { sendGitPush } from '../../git-push-client';
 import {
   basename,
   changedCount,
@@ -96,6 +97,25 @@ const FETCH_TIMEOUT_MS = 50_000;
  * 提前停，而数据其实还在路上。兜底时长得按目录数算。
  */
 const FETCH_PER_DIR_MS = 45_000;
+
+/**
+ * 单目录 `git push` 中（与刷新 / fetch 分开：推送是另一条命令、另一套超时）。
+ *
+ * 完成判据与 fetch 相同：模块推完发一条 `WorkspaceGitStatus`，`applyGit`
+ * 按目录合并推进 `gitDirRevision`——这里预先钉住各目录的当前序号，回包推进
+ * 就把对应目录的转圈收掉。
+ */
+const pushingDirs = ref<Set<string>>(new Set());
+/** 整卡「推送全部」钉住的目录（与 `pushingDirs` 交叉但分开记，理由同 fetch）。 */
+const pushAllKeys = ref<Set<string>>(new Set());
+const pushingAll = computed(() => pushAllKeys.value.size > 0);
+/** push 的兜底计时器：Core 侧每个目录最多 60s，这里留一点余量。 */
+let pushTimer: number | undefined;
+const PUSH_TIMEOUT_MS = 65_000;
+/** Core 侧**单个目录** push 的硬超时（`git::GIT_PUSH_TIMEOUT`）；串行按 N 算。 */
+const PUSH_PER_DIR_MS = 60_000;
+/** 推送请求的序号钉值（与 refresh/fetch 的 `requestedRev` 分开，互不干扰）。 */
+const pushRequestedRev = new Map<string, number>();
 
 /**
  * 本次整卡刷新是否在等"任何一个回包"。
@@ -166,6 +186,24 @@ const expansion = useGitExpansion(dirs);
  */
 const fetchableDirs = computed(() =>
   dirs.value.filter((dir) => dir.is_repo && !nodeOf(dir.directory)),
+);
+
+/**
+ * 卡头「推送全部」的作用对象：**本机、有上游且领先上游**的仓库。
+ *
+ * 不把所有本机仓库都塞进去：干净仓库按 `git push` 只是
+ * "Everything up-to-date" 的空跑，没有上游的还会成功不了、在卡片上亮红字。
+ * 只推 `ahead > 0` 的仓库，点一次正好把待推送的都送上去；跨机目录同理不
+ * 支持（对端执行需要新的联邦查询类型，这一版不做）。
+ */
+const pushableDirs = computed(() =>
+  dirs.value.filter(
+    (dir) =>
+      dir.is_repo &&
+      !nodeOf(dir.directory) &&
+      Boolean(dir.upstream) &&
+      (dir.ahead ?? 0) > 0,
+  ),
 );
 
 /**
@@ -308,6 +346,70 @@ function requestFetchAll(): void {
 }
 
 /**
+ * 对一个目录执行 `git push`（本目录的「推送」按钮）。
+ *
+ * 与 `requestFetch` 同构：发 `InvokeModuleOp{workspace.gitPush}` 并钉住该目录
+ * 的当前更新序号，模块推完回 `WorkspaceGitStatus`，快照一推进就收掉转圈。
+ * 跨机目录不出现这个按钮（模块不支持对端推送，前端也就不发）。
+ */
+function requestPush(directory: string): void {
+  const session = props.session;
+  if (!state.connected || !props.teamId || !session) return;
+  const key = normalizeDir(directory);
+  if (pushingDirs.value.has(key)) return;
+  pushingDirs.value = new Set([...pushingDirs.value, key]);
+  pushRequestedRev.set(key, gitDirRevision(state.activeRegion, props.teamId, session.id, key));
+  const sent = sendGitPush({
+    teamId: props.teamId,
+    sessionId: session.id,
+    directories: [directory],
+  });
+  if (!sent) {
+    pushingDirs.value = new Set([...pushingDirs.value].filter((item) => item !== key));
+    return;
+  }
+  window.clearTimeout(pushTimer);
+  pushTimer = window.setTimeout(() => {
+    // 事件丢了也要收敛（否则那个目录的「推送」会一直转）。
+    pushingDirs.value = new Set();
+  }, PUSH_TIMEOUT_MS);
+}
+
+/**
+ * 对**全部待推送的本机仓库**执行 `git push`（卡头的按钮）。
+ *
+ * 只传 `pushableDirs`（领先上游的仓库）：Core 侧 `git push` 不带参数、推当前
+ * 分支到它自己的上游，没有待推送的仓库没必要也去连一次远端。目录数 N 已知，
+ * 兜底时长按 `65s + (N-1) × 60s` 计算（逐目录串行，与 fetch 同一理由）。
+ */
+function requestPushAll(): void {
+  const session = props.session;
+  if (!state.connected || !props.teamId || !session || pushingAll.value) return;
+  const targets = pushableDirs.value;
+  if (!targets.length) return;
+  const keys = targets.map((dir) => normalizeDir(dir.directory));
+  pushingDirs.value = new Set([...pushingDirs.value, ...keys]);
+  pushAllKeys.value = new Set(keys);
+  for (const key of keys) {
+    pushRequestedRev.set(key, gitDirRevision(state.activeRegion, props.teamId, session.id, key));
+  }
+  const sent = sendGitPush({
+    teamId: props.teamId,
+    sessionId: session.id,
+    directories: targets.map((dir) => dir.directory),
+  });
+  if (!sent) {
+    pushingDirs.value = new Set([...pushingDirs.value].filter((item) => !keys.includes(item)));
+    pushAllKeys.value = new Set();
+    return;
+  }
+  window.clearTimeout(pushTimer);
+  pushTimer = window.setTimeout(() => {
+    pushingDirs.value = new Set();
+    pushAllKeys.value = new Set();
+  }, PUSH_TIMEOUT_MS + Math.max(0, keys.length - 1) * PUSH_PER_DIR_MS);
+}
+/**
  * 打开「提交图」覆盖面板（悬浮在消息区之上）。
  *
  * 目录走模块内的一次性意图（`git-graph-intent.ts`），不塞进任何 store：
@@ -337,29 +439,38 @@ watch(workspaceRevision, () => {
     loading.value = false;
   }
   if (!props.session) return;
-  // 两条忙碌态共用同一套"序号是否推进"的判据，但各自收敛：一次 fetch 的回包
-  // 不该把同目录上还在飞的刷新也收掉（反之亦然）。
-  const converge = (busy: Set<string>): Set<string> => {
+  // 忙碌态共用"序号是否推进"的判据，但各自钉住自己的序号表、各自收敛：
+  // 一次 fetch 的回包不该把同目录上还在飞的刷新 / 推送也收掉（反之亦然）。
+  const converge = (busy: Set<string>, revs: Map<string, number>): Set<string> => {
     const next = new Set(busy);
     for (const dir of next) {
       const rev = gitDirRevision(state.activeRegion, props.teamId, props.session!.id, dir);
-      if (rev > (requestedRev.get(dir) ?? 0)) next.delete(dir);
+      if (rev > (revs.get(dir) ?? 0)) next.delete(dir);
     }
     return next;
   };
   if (refreshingDirs.value.size) {
-    const next = converge(refreshingDirs.value);
+    const next = converge(refreshingDirs.value, requestedRev);
     if (next.size !== refreshingDirs.value.size) refreshingDirs.value = next;
   }
   if (fetchingDirs.value.size) {
-    const next = converge(fetchingDirs.value);
+    const next = converge(fetchingDirs.value, requestedRev);
     if (next.size !== fetchingDirs.value.size) fetchingDirs.value = next;
   }
   // 卡头「获取全部」的转圈单独收敛：它的完成条件是**它钉住的那批目录**都推进了
   // （Core 是串行 fetch 完才发一条快照，所以实际上是同时推进的）。
   if (fetchAllKeys.value.size) {
-    const next = converge(fetchAllKeys.value);
+    const next = converge(fetchAllKeys.value, requestedRev);
     if (next.size !== fetchAllKeys.value.size) fetchAllKeys.value = next;
+  }
+  // 推送同理（单目录与「推送全部」各有自己的待收敛集合）。
+  if (pushingDirs.value.size) {
+    const next = converge(pushingDirs.value, pushRequestedRev);
+    if (next.size !== pushingDirs.value.size) pushingDirs.value = next;
+  }
+  if (pushAllKeys.value.size) {
+    const next = converge(pushAllKeys.value, pushRequestedRev);
+    if (next.size !== pushAllKeys.value.size) pushAllKeys.value = next;
   }
 });
 
@@ -418,6 +529,10 @@ watch(
     expansion.reset();
     onlyChanged.value = false;
     requestedRev.clear();
+    pushRequestedRev.clear();
+    pushingDirs.value = new Set();
+    pushAllKeys.value = new Set();
+    window.clearTimeout(pushTimer);
     if (props.session) request();
     else loading.value = false;
   },
@@ -436,6 +551,7 @@ onBeforeUnmount(() => {
   window.clearTimeout(cardTimer);
   window.clearTimeout(dirTimer);
   window.clearTimeout(fetchTimer);
+  window.clearTimeout(pushTimer);
 });
 </script>
 
@@ -477,6 +593,32 @@ onBeforeUnmount(() => {
           @click="requestFetchAll()"
         >
           <PanelIcon name="download" size="sm" />
+          <PanelIcon name="download" size="sm" />
+        </NeumorphismButton>
+        <!-- 「推送全部」：与行内上传图标同一动作、不同作用面（这里 = 所有
+             领先上游的本机仓库）。只算 ahead>0 的仓库——干净仓库推了也只是
+             "Everything up-to-date" 的空跑，没上游的还会亮红字。跨机目录同
+             fetch 不支持；没有待推送时禁用并说明原因。 -->
+        <NeumorphismButton
+          class="wgc-head__push-all"
+          :size="26"
+          variant="ghost"
+          shape="square"
+          :loading="pushingAll"
+          :disabled="
+            pushingAll || loading || !state.connected || !session || !pushableDirs.length
+          "
+          :aria-label="pushingAll ? '正在推送全部仓库' : '推送全部（git push）'"
+          :title="
+            pushingAll
+              ? '正在逐个推送到远端…'
+              : pushableDirs.length
+                ? `对 ${pushableDirs.length} 个领先上游的本机仓库执行 git push`
+                : '没有待推送的提交（需本机仓库领先上游）'
+          "
+          @click="requestPushAll()"
+        >
+          <PanelIcon name="upload" size="sm" />
         </NeumorphismButton>
         <NeumorphismButton
           class="wgc-head__refresh"
@@ -526,10 +668,12 @@ onBeforeUnmount(() => {
             :group-open="(kind) => expansion.isGroupOpen(dir, kind)"
             :refreshing="refreshingDirs.has(normalizeDir(dir.directory))"
             :fetching="fetchingDirs.has(normalizeDir(dir.directory))"
+            :pushing="pushingDirs.has(normalizeDir(dir.directory))"
             @toggle-row="expansion.toggleRow(dir)"
             @toggle-group="(kind) => expansion.toggleGroup(dir, kind)"
             @refresh-dir="requestDir(dir.directory)"
             @fetch-dir="requestFetch(dir.directory)"
+            @push-dir="requestPush(dir.directory)"
             @open-graph="openGraph(dir.directory)"
           />
         </template>

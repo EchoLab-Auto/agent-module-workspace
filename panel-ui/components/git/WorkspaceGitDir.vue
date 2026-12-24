@@ -53,6 +53,8 @@ const props = defineProps<{
   refreshing?: boolean;
   /** 正在对本目录执行 `git fetch`（与「刷新」是两件事，各有自己的转圈）。 */
   fetching?: boolean;
+  /** 正在对本目录执行 `git push`（与 fetch / 刷新各有自己的转圈）。 */
+  pushing?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -60,6 +62,7 @@ const emit = defineEmits<{
   (event: 'toggle-group', kind: ChangeKind): void;
   (event: 'refresh-dir'): void;
   (event: 'fetch-dir'): void;
+  (event: 'push-dir'): void;
   /** 跳到主区「提交图」视图（目录由父组件带过去）。 */
   (event: 'open-graph'): void;
 }>();
@@ -113,6 +116,17 @@ const fetchedAgoLabel = computed(() => fetchedAgo(props.dir.fetched_at));
  */
 const isRemote = computed(() => Boolean(nodeOf(props.dir.directory)));
 
+/**
+ * 能推送吗：本机仓库 + 有上游 + 本地领先（`ahead > 0`）。
+ *
+ * 没有领先时 `git push` 只会回 "Everything up-to-date"，没有上游则必然失败
+ * ——两种情况都让按钮禁用并写清原因，比点了再弹一句错误更友好。`ahead` 的
+ * 基准可能过旧（远端有新提交时 push 会被 git 拒绝），那一步由 git 自己报错，
+ * 面板照样显示原因。
+ */
+const canPush = computed(
+  () => !isRemote.value && Boolean(props.dir.upstream) && (props.dir.ahead ?? 0) > 0,
+);
 /** 行悬停提示：全路径 + 分支 / 同步 / 计数 / stash / 提交 / 时间（收起态也读得到）。 */
 const rowTip = computed(() => {
   const dir = props.dir;
@@ -174,6 +188,10 @@ function onFetchKey(event: KeyboardEvent): void {
   activate(event, () => emit('fetch-dir'));
 }
 
+function onPushKey(event: KeyboardEvent): void {
+  if (props.pushing || !canPush.value) return;
+  activate(event, () => emit('push-dir'));
+}
 function onGraphKey(event: KeyboardEvent): void {
   activate(event, () => emit('open-graph'));
 }
@@ -341,6 +359,31 @@ function onGraphKey(event: KeyboardEvent): void {
           @keydown.stop="onFetchKey"
         >
           <PanelIcon name="download" size="xs" :class="{ 'wgc-fetch__spin': fetching }" />
+        </span>
+        <!-- 推送：把当前分支推到它的上游（不带 --force）。与获取远端是两个方向
+             的动作，各自转圈；没有上游 / 没有领先时不隐藏而是禁用——悬停能说清
+             "为什么现在不能推"。跨机目录同样不给。 -->
+        <span
+          v-if="!isRemote"
+          class="wgc-push"
+          :class="{ 'wgc-push--busy': pushing, 'wgc-push--off': !canPush }"
+          role="button"
+          tabindex="0"
+          :aria-disabled="pushing || !canPush ? 'true' : undefined"
+          :aria-label="pushing ? '正在推送到远端' : canPush ? '推送当前分支（git push）' : '没有待推送的提交'"
+          :title="
+            pushing
+              ? '正在推送到远端…'
+              : canPush
+                ? `git push ${dir.upstream ?? ''} —— 把 ${dir.ahead} 个本地提交推到远端`
+                : dir.upstream
+                  ? '没有待推送的提交（本地不领先上游）'
+                  : '当前分支没有上游分支，无法推送'
+          "
+          @click.stop="!pushing && canPush && emit('push-dir')"
+          @keydown.stop="onPushKey"
+        >
+          <PanelIcon name="upload" size="xs" :class="{ 'wgc-push__spin': pushing }" />
         </span>
         <span
           class="wgc-refresh"
@@ -605,7 +648,8 @@ function onGraphKey(event: KeyboardEvent): void {
 }
 /* 忙碌态：图标自转（与整卡按钮里 ui-frame 的内建 spinner 同语义） */
 .wgc-refresh__spin,
-.wgc-fetch__spin {
+.wgc-fetch__spin,
+.wgc-push__spin {
   animation: wgc-refresh-spin 1s linear infinite;
 }
 
@@ -638,6 +682,46 @@ function onGraphKey(event: KeyboardEvent): void {
   opacity: 0.55;
 }
 
+/* 推送：与获取远端同一副外观（同一行里的反方向动作）。没有可推提交时
+   保持可见但变淡并禁用点击——悬停能解释"为什么现在不能推"。 */
+.wgc-push {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 14px;
+  border-radius: 5px;
+  background: var(--panel-hover);
+  color: var(--nm-text-secondary);
+  cursor: pointer;
+  user-select: none;
+  opacity: 0.75;
+}
+.wgc-push:hover {
+  background: var(--panel-accent-soft);
+  color: var(--panel-accent);
+  opacity: 1;
+}
+.wgc-push:focus-visible {
+  outline: 1px solid var(--panel-accent);
+}
+.wgc-push--busy {
+  cursor: default;
+  opacity: 0.55;
+}
+.wgc-push--off {
+  cursor: default;
+  opacity: 0.35;
+}
+.wgc-push--off:hover {
+  background: var(--panel-hover);
+  color: var(--nm-text-secondary);
+  opacity: 0.35;
+}
+.wgc-push--off:focus-visible {
+  outline: none;
+}
 /* 提交图入口：与上面两个图标钮同一副外观（同一行里的对等动作），
    不加忙碌态——跳转是瞬时的，视图自己负责加载。 */
 .wgc-graph {

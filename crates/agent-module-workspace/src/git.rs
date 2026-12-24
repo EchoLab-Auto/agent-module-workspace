@@ -20,6 +20,13 @@ pub const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(45);
 /// 每类变更明细的条数上限（已暂存 / 已修改 / 未跟踪**各算**）。
 pub const CHANGED_FILES_CAP: usize = 30;
 
+/// 单次 `git push` 的硬超时。
+///
+/// 60s：推送要上传对象到远端，弱网下通常比 fetch 更慢（fetch 已有 45s，
+/// 这里多留一点上传余量）；仍然要有上限——没有上限时一个挂住的对端会把
+/// 面板的「推送」永远转下去。
+pub const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// 单次 `git log`（提交图）的硬超时。
 ///
 /// 10s 而不是 [`GIT_TIMEOUT`] 的 5s：`--all` 要遍历**所有**分支的提交，
@@ -148,11 +155,7 @@ fn fetch_head_mtime_secs(path: &std::path::Path) -> Option<i64> {
 /// [`run_git_with_timeout`] 原样塞进失败原因里（它对非零退出码取 stderr），
 /// 而成功时我们又不看它。静默更干净。
 pub fn fetch_dir(directory: &str) -> String {
-    match run_git_with_timeout(
-        directory,
-        &["fetch", "--quiet"],
-        GIT_FETCH_TIMEOUT,
-    ) {
+    match run_git_with_timeout(directory, &["fetch", "--quiet"], GIT_FETCH_TIMEOUT) {
         GitOutcome::Ok(_) => String::new(),
         // 没有配远端（纯本地仓库）是**常态**而不是错误：说清楚，别让用户
         // 以为 fetch 坏了。
@@ -179,6 +182,53 @@ fn summarize_fetch_failure(stderr: &str) -> String {
     }
 }
 
+/// 对目录执行 `git push`（推当前分支到其上游；`--quiet` 压掉进度输出）。
+///
+/// 返回空串 = 成功；非空 = 一句人读的失败原因（调用方据此写进该目录的
+/// `error`，与 [`fetch_dir`] 同一约定）。不传 `--force` / `--force-with-lease`
+/// ——推送是用户显式动作，"远端不是我能覆盖的"必须由 git 拒绝，而不是我们
+/// 替他决定。
+pub fn push_dir(directory: &str) -> String {
+    match run_git_with_timeout(directory, &["push", "--quiet"], GIT_PUSH_TIMEOUT) {
+        GitOutcome::Ok(_) => String::new(),
+        GitOutcome::Failed(stderr) => summarize_push_failure(&stderr),
+        GitOutcome::Unavailable(message) => message,
+    }
+}
+
+/// 把 `git push` 的 stderr 收敛成一句人读原因。
+///
+/// push 的失败输出通常先给 `To <remote>` 之类的定位行，再给 `! [rejected]`
+/// 或 `fatal:` 的真正原因——只取第一条非空行会拿到没有信息量的那行。这里
+/// 优先挑带原因的行，再退回第一条非空行。
+fn summarize_push_failure(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let line = lines
+        .iter()
+        .find(|line| {
+            line.starts_with("fatal:")
+                || line.starts_with("error:")
+                || line.contains("[rejected]")
+                || line.contains("! [remote rejected]")
+        })
+        .copied()
+        .or_else(|| lines.first().copied())
+        .unwrap_or("git push 失败（git 未给出原因）");
+    if line.contains("has no upstream branch") || line.contains("No configured push destination") {
+        "当前分支没有上游分支（先在终端 git push -u origin <分支> 设置上游）".to_string()
+    } else if line.contains("non-fast-forward")
+        || line.contains("fetch first")
+        || line.contains("[rejected]")
+    {
+        "远端有新提交，先获取（fetch）并合并后再推送".to_string()
+    } else {
+        line.to_string()
+    }
+}
 /// Collect the read-only git status of one directory (blocking; wrap in
 /// `spawn_blocking` on async paths).
 pub fn collect_dir_git(directory: &str) -> WorkspaceGitInfo {
@@ -217,9 +267,15 @@ pub fn collect_dir_git(directory: &str) -> WorkspaceGitInfo {
     }
     // 上游全名（`origin/main`）。无上游时 git 退出非零 → 保持 None：
     // 面板据此不显示箭头，而不是显示一对恒为 0 的无意义数字。
-    if let GitOutcome::Ok(out) =
-        run_git(directory, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
-    {
+    if let GitOutcome::Ok(out) = run_git(
+        directory,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    ) {
         let name = out.trim();
         if !name.is_empty() && name != "@{upstream}" {
             info.upstream = Some(name.to_string());
@@ -324,10 +380,9 @@ pub fn collect_dir_git(directory: &str) -> WorkspaceGitInfo {
     // 时间在中、subject 在尾，三段才切得干净。`%cI` = 提交者时间（ISO 8601 /
     // RFC 3339，带时区），git 2.2 起可用；更老的 git 会让整条命令失败，此时
     // 两项都留空（不显示，而不是显示错的）。
-    if let GitOutcome::Ok(out) = run_git(
-        directory,
-        &["log", "-1", "--pretty=format:%h%x00%cI%x00%s"],
-    ) {
+    if let GitOutcome::Ok(out) =
+        run_git(directory, &["log", "-1", "--pretty=format:%h%x00%cI%x00%s"])
+    {
         let mut parts = out.trim().split('\0');
         let hash = parts.next().unwrap_or("").trim();
         let time = parts.next().unwrap_or("").trim();
@@ -507,7 +562,6 @@ fn first_line(text: &str) -> String {
         .to_string()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,13 +722,29 @@ mod tests {
         git_in(&root, &["commit", "-q", "-m", "first commit"]);
 
         let info = collect_dir_git(root.to_str().unwrap());
-        assert_eq!(info.last_commit.as_deref().map(|s| s.contains("first commit")), Some(true), "{info:?}");
+        assert_eq!(
+            info.last_commit
+                .as_deref()
+                .map(|s| s.contains("first commit")),
+            Some(true),
+            "{info:?}"
+        );
         // 摘要仍是 `<short-hash> <subject>`（老前端照常显示整串）
         let summary = info.last_commit.clone().unwrap();
-        assert!(summary.split(' ').next().map(|h| h.len() >= 7).unwrap_or(false), "{summary}");
+        assert!(
+            summary
+                .split(' ')
+                .next()
+                .map(|h| h.len() >= 7)
+                .unwrap_or(false),
+            "{summary}"
+        );
         // 时间必须是 RFC 3339（`2026-10-19T10:23:45+08:00` 这种形状）
         let time = info.last_commit_time.clone().expect("commit time");
-        assert!(time.len() >= 19 && time.contains('T'), "not RFC3339: {time}");
+        assert!(
+            time.len() >= 19 && time.contains('T'),
+            "not RFC3339: {time}"
+        );
         assert_eq!(info.stash, 0, "没有 stash 时报 0");
 
         // 造两条 stash（stash 需要改动才能存）
@@ -685,7 +755,11 @@ mod tests {
         let info = collect_dir_git(root.to_str().unwrap());
         assert_eq!(info.stash, 2, "{info:?}");
         // stash 不影响工作区干净的判断
-        assert_eq!((info.staged, info.modified, info.untracked), (0, 0, 0), "{info:?}");
+        assert_eq!(
+            (info.staged, info.modified, info.untracked),
+            (0, 0, 0),
+            "{info:?}"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -777,7 +851,11 @@ mod tests {
             .args(&args)
             .output()
             .expect("git commit-tree");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
@@ -795,7 +873,11 @@ mod tests {
         assert_eq!(graph.head.as_deref(), Some(third.as_str()));
         assert_eq!(graph.branch.as_deref(), Some("main"));
         assert_eq!(
-            graph.commits.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(),
+            graph
+                .commits
+                .iter()
+                .map(|c| c.hash.as_str())
+                .collect::<Vec<_>>(),
             vec![third.as_str(), second.as_str(), first.as_str()],
             "提交必须新 → 旧"
         );
@@ -854,7 +936,11 @@ mod tests {
 
         let page2 = collect_dir_graph(root.to_str().unwrap(), 2, 2);
         assert_eq!(
-            page2.commits.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(),
+            page2
+                .commits
+                .iter()
+                .map(|c| c.hash.as_str())
+                .collect::<Vec<_>>(),
             vec![hashes[2].as_str(), hashes[3].as_str()]
         );
         std::fs::remove_dir_all(&root).ok();
@@ -924,5 +1010,44 @@ mod tests {
             error.contains("不是 git 仓库") || error.contains("无法执行 git"),
             "unexpected: {error}"
         );
+    }
+    /// `git push`：把当前分支推到已配置的上游；成功后返回空串、`ahead` 归零。
+    #[test]
+    fn push_dir_pushes_current_branch_to_upstream() {
+        let root = scratch_repo("push-ok");
+        let bare = std::env::temp_dir().join(format!("echo-git-push-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        git_in(&bare, &["init", "-q", "--bare"]);
+        git_in(&root, &["checkout", "-q", "-b", "main"]);
+        git_in(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        commit_in(&root, "c1");
+        git_in(&root, &["push", "-q", "-u", "origin", "main"]);
+        commit_in(&root, "c2");
+        let second = head_of(&root);
+        assert_eq!(collect_dir_git(root.to_str().unwrap()).ahead, 1);
+
+        let outcome = push_dir(root.to_str().unwrap());
+        assert!(outcome.is_empty(), "push should succeed: {outcome}");
+        let remote = std::process::Command::new("git")
+            .args(["-C", bare.to_str().unwrap(), "rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap();
+        assert!(remote.status.success());
+        assert_eq!(String::from_utf8_lossy(&remote.stdout).trim(), second);
+        assert_eq!(collect_dir_git(root.to_str().unwrap()).ahead, 0);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// 没有上游：失败原因收敛成一句人读中文（不是整段 stderr）。
+    #[test]
+    fn push_dir_without_upstream_is_summarized() {
+        let root = scratch_repo("push-no-upstream");
+        git_in(&root, &["checkout", "-q", "-b", "main"]);
+        commit_in(&root, "c1");
+        let outcome = push_dir(root.to_str().unwrap());
+        assert!(outcome.contains("上游分支"), "unexpected: {outcome}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
