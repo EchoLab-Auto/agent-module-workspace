@@ -67,6 +67,9 @@ function sendWorkspaceActivate(context: PanelAppContext, id: string | null, conv
   });
 }
 
+/** `setup` 里赋值；hooks.resync 没有 context 参数，只能经它转一次。 */
+let resyncWorkspace: () => void = () => {};
+
 function setup(context: PanelAppContext): void {
   // 依赖**结构版本号**：`workspace` 是普通对象，直接 watch 它的属性不会触发
   //（这些字段是模块自己的，不是壳的 reactive state）。
@@ -124,12 +127,36 @@ function setup(context: PanelAppContext): void {
     },
     { immediate: true },
   );
+
+  // 宿主通知「丢了帧 / 用户点了重新加载」时调用（Panel 的 hooks.resync）：
+  // 扩展的投影（会话列表 / git 快照 / 文件树）活在扩展内存里，壳补不了，
+  // 只能按"新基线"重拉一份（2026-12）。
+  resyncWorkspace = () => {
+    if (!state.connected) return;
+    connectionEpoch += 1;
+    fetchKey = '';
+    wasConnected = true;
+    const team = currentTeam(state);
+    if (!team || !teamModuleEnabled(team, 'echo-agent.workspace')) return;
+    const key = `${team.core ?? ''}:${team.id}`;
+    fetchKey = `${connectionEpoch}:${key}`;
+    sendCommand({ RequestWorkspaceSessions: { team_id: team.id } });
+    const card = workspaceCard(team.id);
+    if (card) {
+      sendCommand({
+        RequestWorkspaceGitStatus: { team_id: team.id, session_id: card.id },
+      });
+    }
+  };
 }
 
 registerPanelExtension(definePanelExtension({
   id: 'echo-agent.workspace',
   hooks: {
     setup,
+    resync() {
+      resyncWorkspace();
+    },
     teamLanding(teamId) {
       if (workspace.teamId !== teamId) return LOCAL_DEFAULT_SESSION;
       return localSessionProjection(workspace.active, workspace.activeConversation, workspace.sessions);
