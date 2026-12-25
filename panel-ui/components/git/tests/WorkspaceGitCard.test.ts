@@ -853,6 +853,26 @@ describe('WorkspaceGitCard（工作区 git 状态卡）', () => {
       wrapper.unmount();
     });
 
+    /**
+     * 卡头每个按钮**只有一个图标**（2026-12 缺陷）。
+     *
+     * 上一版在「获取全部远端」里把 `<PanelIcon name="download">` 写了两遍，
+     * 屏幕上就是并排两个下箭头。顺序 / aria-label / 点击行为全照常对，只有
+     * 图标数不对——所以单测一个都不响，只能靠这条按 DOM 数。
+     */
+    it('卡头按钮各只有一个图标（不重复渲染）', async () => {
+      const wrapper = mountWith([info({ branch: 'main', upstream: 'origin/main' })]);
+      await nextTick();
+      for (const selector of [
+        '.wgc-head__fetch-all',
+        '.wgc-head__push-all',
+        '.wgc-head__refresh',
+      ]) {
+        expect(wrapper.find(selector).findAll('svg.nm-icon').length, selector).toBe(1);
+      }
+      wrapper.unmount();
+    });
+
     it('跨机目录不算「本机仓库」；全是跨机时按钮禁用', async () => {
       const remoteOnly = mountWith([
         info({ directory: 'node://peer/srv/a', branch: 'main', upstream: 'origin/main' }),

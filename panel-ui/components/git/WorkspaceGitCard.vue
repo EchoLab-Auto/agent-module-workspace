@@ -593,7 +593,6 @@ onBeforeUnmount(() => {
           @click="requestFetchAll()"
         >
           <PanelIcon name="download" size="sm" />
-          <PanelIcon name="download" size="sm" />
         </NeumorphismButton>
         <!-- 「推送全部」：与行内上传图标同一动作、不同作用面（这里 = 所有
              领先上游的本机仓库）。只算 ahead>0 的仓库——干净仓库推了也只是
